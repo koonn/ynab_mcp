@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "ynab": {
+      "command": "uv",
+      "args": ["run", "ynab-mcp"],
+      "env": {
+        "YNAB_API_TOKEN": "${YNAB_API_TOKEN}"
+      }
+    }
+  }
+}
