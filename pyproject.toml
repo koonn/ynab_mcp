@@ -3,8 +3,9 @@ name = "ynab-mcp"
 version = "0.1.0"
 description = "Read-only MCP server for YNAB (Daily/Weekly/Monthly spending review, personal use)"
 readme = "README.md"
+license = "Apache-2.0"
 authors = [
-    { name = "Konno Takahiro", email = "konnie211@gmail.com" }
+    { name = "koonn", email = "koonn@users.noreply.github.com" }
 ]
 requires-python = ">=3.13"
 dependencies = [

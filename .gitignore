@@ -26,3 +26,6 @@ venv/
 # editors
 .vscode/
 .idea/
+
+# personal working notes (Claude Code local state)
+.claude/

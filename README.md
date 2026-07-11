@@ -46,7 +46,7 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
   "mcpServers": {
     "ynab": {
       "command": "uv",
-      "args": ["run", "--directory", "/Users/takahirokonno/projects/ynab_mcp", "ynab-mcp"],
+      "args": ["run", "--directory", "/path/to/ynab_mcp", "ynab-mcp"],
       "env": { "YNAB_API_TOKEN": "${YNAB_API_TOKEN}" }
     }
   }
@@ -63,3 +63,7 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 ## 提供するPrompt
 
 - `daily_review` / `weekly_review` / `monthly_review` — 定型の振り返りプロンプト
+
+## License
+
+Apache License 2.0. 詳細は [LICENSE](./LICENSE) を参照。
