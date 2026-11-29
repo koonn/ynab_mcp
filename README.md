@@ -56,7 +56,8 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 ## 提供するTool
 
 - `list_budgets` — Budget一覧
-- `get_categories(budget_id?)` — カテゴリと当月のbudgeted/activity/balance
+- `get_categories(budget_id?, month?)` — カテゴリのbudgeted/activity/balance(省略時は当月。`month`指定時はその月とReady to Assign)
+- `list_accounts(budget_id?)` — 口座一覧と現在の残高
 - `list_transactions(budget_id?, since_date?, until_date?, category_id?, type?)` — 取引明細
 - `get_period_summary(period, budget_id?, date?)` — 期間別の支出実績+月次予算からの按分ペース(参考値)
 

@@ -43,25 +43,77 @@ async def list_budgets(ctx: Context) -> list[dict]:
     ]
 
 
+def _amounts(source: dict, *keys: str) -> dict:
+    """指定キーの金額を、milliunitsと通貨換算値の両方にして返す。"""
+    out = {}
+    for key in keys:
+        out[f"{key}_milliunits"] = source[key]
+        out[key] = aggregations.milli_to_currency(source[key])
+    return out
+
+
+def _category(c: dict) -> dict:
+    return {"id": c["id"], "name": c["name"], **_amounts(c, "budgeted", "activity", "balance")}
+
+
+async def _month_categories(client: YnabClient, budget_id: str, month: str) -> dict:
+    """指定月のカテゴリを、当月版と同じグループ構造に組み直す。
+
+    月エンドポイントのカテゴリは平らな配列なので、グループ名と並びは当月の一覧から引く。
+    非表示カテゴリは、その月に金額があれば含める(落とすとYNABアプリの数字と合わなくなる)。
+    """
+    month_detail = await client.get_month(budget_id, month)
+    by_group: dict[str, list[dict]] = {}
+    for c in month_detail["categories"]:
+        has_amount = any(c[key] for key in ("budgeted", "activity", "balance"))
+        if c.get("deleted") or (c.get("hidden") and not has_amount):
+            continue
+        by_group.setdefault(c["category_group_id"], []).append(
+            {**_category(c), "hidden": bool(c.get("hidden"))}
+        )
+
+    groups = await client.get_categories(budget_id)
+    category_groups = [
+        {"id": g["id"], "name": g["name"], "categories": by_group.pop(g["id"])}
+        for g in groups
+        if g["id"] in by_group
+    ]
+    # 当月の一覧に無いグループのカテゴリも、黙って落とさず返す
+    group_names = {
+        c["category_group_id"]: c.get("category_group_name") for c in month_detail["categories"]
+    }
+    category_groups += [
+        {"id": group_id, "name": group_names[group_id], "categories": categories}
+        for group_id, categories in by_group.items()
+    ]
+    return {
+        "month": month_detail["month"],
+        **_amounts(month_detail, "to_be_budgeted"),
+        "category_groups": category_groups,
+    }
+
+
 @mcp.tool()
-async def get_categories(ctx: Context, budget_id: str | None = None) -> list[dict]:
-    """カテゴリグループとカテゴリ、当月のbudgeted/activity/balanceを返す。"""
+async def get_categories(
+    ctx: Context, budget_id: str | None = None, month: str | None = None
+) -> list[dict] | dict:
+    """カテゴリグループとカテゴリのbudgeted/activity/balanceを返す。
+
+    month を省略すると当月分をグループの配列で返す。
+    month (YYYY-MM または YYYY-MM-01) を指定すると、その月の
+    {month, to_be_budgeted(Ready to Assign), category_groups} を返す。
+    """
     client = _client(ctx)
+    normalized_month = aggregations.normalize_month(month) if month is not None else None
     resolved_budget_id = await _resolve_budget_id(client, budget_id)
+    if normalized_month:
+        return await _month_categories(client, resolved_budget_id, normalized_month)
+
     groups = await client.get_categories(resolved_budget_id)
     result = []
     for group in groups:
         categories = [
-            {
-                "id": c["id"],
-                "name": c["name"],
-                "budgeted_milliunits": c["budgeted"],
-                "budgeted": aggregations.milli_to_currency(c["budgeted"]),
-                "activity_milliunits": c["activity"],
-                "activity": aggregations.milli_to_currency(c["activity"]),
-                "balance_milliunits": c["balance"],
-                "balance": aggregations.milli_to_currency(c["balance"]),
-            }
+            _category(c)
             for c in group.get("categories", [])
             if not c.get("hidden") and not c.get("deleted")
         ]
@@ -74,6 +126,29 @@ async def get_categories(ctx: Context, budget_id: str | None = None) -> list[dic
                 }
             )
     return result
+
+
+@mcp.tool()
+async def list_accounts(ctx: Context, budget_id: str | None = None) -> list[dict]:
+    """口座一覧と現在の残高を返す(削除済みは除く。閉鎖済みは closed=true で含む)。
+
+    残高はYNABの生の符号(クレジットカードの未払いはマイナス)。過去時点の残高ではない。
+    """
+    client = _client(ctx)
+    resolved_budget_id = await _resolve_budget_id(client, budget_id)
+    accounts = await client.list_accounts(resolved_budget_id)
+    return [
+        {
+            "id": a["id"],
+            "name": a["name"],
+            "type": a["type"],
+            "on_budget": a["on_budget"],
+            "closed": a["closed"],
+            **_amounts(a, "balance", "cleared_balance", "uncleared_balance"),
+        }
+        for a in accounts
+        if not a.get("deleted")
+    ]
 
 
 @mcp.tool()
@@ -100,6 +175,7 @@ async def list_transactions(
         {
             "id": t["id"],
             "date": t["date"],
+            "account_name": t.get("account_name"),
             "payee_name": t.get("payee_name"),
             "category_id": t.get("category_id"),
             "category_name": t.get("category_name"),

@@ -62,6 +62,12 @@ class YnabClient:
     async def get_categories(self, budget_id: str) -> list[dict]:
         return (await self._get(f"/budgets/{budget_id}/categories"))["category_groups"]
 
+    async def get_month(self, budget_id: str, month: str) -> dict:
+        return (await self._get(f"/budgets/{budget_id}/months/{month}"))["month"]
+
+    async def list_accounts(self, budget_id: str) -> list[dict]:
+        return (await self._get(f"/budgets/{budget_id}/accounts"))["accounts"]
+
     async def list_transactions(
         self, budget_id: str, since_date: str | None = None, transaction_type: str | None = None
     ) -> list[dict]:

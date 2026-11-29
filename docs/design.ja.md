@@ -48,10 +48,11 @@ ynab_mcp/
 │   ├── tools.py           # 各Toolの実装（client + aggregations を束ねる）
 │   └── prompts.py         # daily/weekly/monthly の定型Prompt定義
 └── tests/
-    └── test_aggregations.py   # 集計・ペース計算のユニットテスト（モックデータ）
+    ├── test_aggregations.py   # 集計・ペース計算のユニットテスト（モックデータ）
+    └── test_tools.py          # Tool出力の組み立てのテスト（偽のクライアント）
 ```
 
-- **`aggregations.py` を純粋関数に切り出す**のが設計上の要点。ここだけをテスト対象にし、API通信やキャッシュから独立させる。
+- **`aggregations.py` を純粋関数に切り出す**のが設計上の要点。テストは API通信やキャッシュから独立させる。
 
 ## 4. Tool インターフェース設計
 
@@ -64,13 +65,18 @@ ynab_mcp/
 
 ### 4.2 `get_categories`
 
-- 入力: `budget_id?: str`
-- 出力: カテゴリグループ → カテゴリの階層。各カテゴリに当月の `budgeted` / `activity` / `balance`（milliunits と換算値の両方）を含む。
+- 入力: `budget_id?: str`, `month?: str(YYYY-MM または YYYY-MM-01)`
+- 出力（`month` 省略時）: カテゴリグループ → カテゴリの階層（配列）。各カテゴリに当月の `budgeted` / `activity` / `balance`（milliunits と換算値の両方）を含む。非表示・削除済みは除く。
+- 出力（`month` 指定時）: `{ "month": "YYYY-MM-01", "to_be_budgeted_milliunits": int, "to_be_budgeted": <換算値>, "category_groups": [...] }`。`to_be_budgeted` は Ready to Assign。`category_groups` は省略時の配列と同じ構造で、各カテゴリに `hidden` が加わる。
+  - 省略時の形を変えないため（後方互換）、月全体の値を持つ指定時だけ dict で包む。
+  - `GET /budgets/{budget_id}/months/{month}` のカテゴリは平らな配列なので、グループ名と並びは `/categories` から引いて組み直す。
+  - **非表示カテゴリは、その月に金額があれば含める**。過去月の集計から落とすと YNAB アプリの数字と合わなくなるため。削除済みは除く。
+  - 突合の注意: 返るカテゴリの `activity` 合計には `Inflow: Ready to Assign`（収入）が含まれるが、YNAB の月単位の `activity` には含まれない。比べるときはこのカテゴリを除く。
 
 ### 4.3 `list_transactions`
 
 - 入力: `budget_id?: str`, `since_date?: str(YYYY-MM-DD)`, `until_date?: str`, `category_id?: str`, `type?: "uncategorized"|"unapproved"`
-- 出力: 取引明細の配列（日付・payee・カテゴリ・金額・メモ等）。深掘り用の生データ。
+- 出力: 取引明細の配列（日付・口座名 `account_name`・payee・カテゴリ・金額・メモ等）。深掘り用の生データ。
 - 注: YNAB API は `since_date` を持つが `until_date` は持たないため、上限日でのフィルタは **サーバー側で実施**する。
 
 ### 4.4 `get_period_summary`
@@ -89,6 +95,13 @@ ynab_mcp/
     }
   }
   ```
+
+### 4.5 `list_accounts`
+
+- 入力: `budget_id?: str`
+- 出力: `[{ "id", "name", "type"（creditCard 等）, "on_budget", "closed", "balance", "cleared_balance", "uncleared_balance" }]`。残高 3 種は milliunits（`*_milliunits`）と換算値の両方。
+- `GET /budgets/{budget_id}/accounts` を使う。削除済みは除き、閉鎖済みは `closed: true` で含める。
+- 符号は YNAB の生のまま（クレジットカードの未払いはマイナス）。残高は現在値のみで、過去時点の残高は API から取れない。
 
 ## 5. 集計ロジック（`aggregations.py`）
 
@@ -149,7 +162,8 @@ ynab_mcp/
 
 ## 9. テスト方針
 
-- `tests/test_aggregations.py` で、期間レンジ決定・実績集計・按分ペース計算を **モックデータ**で検証する。
+- `tests/test_aggregations.py` で、期間レンジ決定・実績集計・按分ペース計算・`month` の正規化を **モックデータ**で検証する。
+- `tests/test_tools.py` で、Tool の出力の組み立て（絞り込み・グループ構造・後方互換）を **偽のクライアント**で検証する。
 - API通信・キャッシュ・MCP登録は自動テスト対象外（手動確認）。
 
 ## 付録: 捨てた選択肢と理由

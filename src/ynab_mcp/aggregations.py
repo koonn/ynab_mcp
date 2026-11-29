@@ -1,4 +1,5 @@
 import calendar
+import re
 from datetime import date, timedelta
 from typing import Literal, TypedDict
 
@@ -10,6 +11,14 @@ PACE_NOTE = "月次予算からの按分による参考値。YNABに週次/日�
 
 def milli_to_currency(milliunits: int) -> float:
     return milliunits / MILLIUNITS_PER_UNIT
+
+
+def normalize_month(month: str) -> str:
+    """ "YYYY-MM" または "YYYY-MM-01" を、YNAB APIが受け取る "YYYY-MM-01" に揃える。"""
+    matched = re.fullmatch(r"(\d{4})-(0[1-9]|1[0-2])(-01)?", month)
+    if not matched:
+        raise ValueError(f"month は YYYY-MM か YYYY-MM-01 の形式で指定してください: {month!r}")
+    return f"{matched[1]}-{matched[2]}-01"
 
 
 def resolve_period_range(period: Period, on_date: date, week_start: int = 0) -> tuple[date, date]:

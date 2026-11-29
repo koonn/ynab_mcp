@@ -40,12 +40,14 @@
 | Tool | 概要 | 主なパラメータ |
 |---|---|---|
 | `list_budgets` | Budget一覧を返す（複数Budget対応の下地） | なし |
-| `get_categories` | カテゴリ（グループ含む）と当月予算・残高を返す | `budget_id`（省略可） |
+| `get_categories` | カテゴリ（グループ含む）の予算・活動・残高を返す。省略時は当月、月指定時はその月と Ready to Assign | `budget_id`（省略可）, `month`（省略可） |
+| `list_accounts` | 口座の一覧と現在の残高を返す | `budget_id`（省略可） |
 | `list_transactions` | 取引明細を返す（深掘り用の生データ） | `budget_id`（省略可）, 期間, カテゴリ等 |
 | `get_period_summary` | 期間（日次/週次/月次）の支出をサーバー側で決定的に集計して返す | `budget_id`（省略可）, 期間指定 |
 
 - `budget_id` は全Toolで **省略可能**とし、省略時は単一の既定Budgetを用いる。将来の複数Budget切替のため、パラメータ自体は最初から持たせる。
-- `accounts` / `payees` / `scheduled_transactions` は MVP 対象外。必要になった時点で追加する。
+- 過去月の Overspent を月ごとに埋め直せるように、MVP 後に `get_categories` の `month` 指定、`list_accounts`、取引の `account_name` を追加した（Read-only のまま）。
+- `payees` / `scheduled_transactions` は対象外。必要になった時点で追加する。
 
 ### 4.2 Weekly / Daily の予算比較
 
@@ -87,7 +89,7 @@
 
 ### 5.6 テスト
 
-- 集計・ペース計算ロジックのみ、モックデータでユニットテストする。
+- 集計・ペース計算ロジックと Tool の出力の組み立てを、モックデータでユニットテストする（実APIは叩かない）。
 - CI・カバレッジ整備は行わない（公開範囲が広がったら見直す）。
 
 ## 6. コスト・制約
