@@ -7,6 +7,7 @@ from ynab_mcp.aggregations import (
     calculate_pace,
     filter_transactions,
     milli_to_currency,
+    normalize_month,
     resolve_period_range,
     summarize_by_category,
     total_spent,
@@ -27,6 +28,17 @@ def tx(
         "category_name": category_name,
         "transfer_account_id": transfer_account_id,
     }
+
+
+class TestNormalizeMonth:
+    @pytest.mark.parametrize("value", ["2026-08", "2026-08-01"])
+    def test_accepts_both_formats(self, value):
+        assert normalize_month(value) == "2026-08-01"
+
+    @pytest.mark.parametrize("value", ["2026-08-15", "2026-13", "2026-8", "current", ""])
+    def test_rejects_other_values(self, value):
+        with pytest.raises(ValueError):
+            normalize_month(value)
 
 
 class TestResolvePeriodRange:
