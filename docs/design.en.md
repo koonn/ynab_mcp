@@ -1,5 +1,7 @@
 # YNAB MCP Server — Design
 
+> **Stale snapshot (2026-12-01):** this English version predates the write feature (assignments and targets, two-step preview/apply, `YNAB_ALLOW_WRITE`). See the Japanese version, section 4.4 of the requirements and 4.6 of the design.
+
 > This is an English snapshot for LLM input. The canonical document is `design.ja.md`; if they diverge, the Japanese version wins. For requirements see `docs/requirements.en.md`.
 
 ## 1. Architecture Overview

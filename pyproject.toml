@@ -1,7 +1,7 @@
 [project]
 name = "ynab-mcp"
 version = "0.1.0"
-description = "Read-only MCP server for YNAB (Daily/Weekly/Monthly spending review, personal use)"
+description = "MCP server for YNAB (spending review and confirmed budget assignment, personal use)"
 readme = "README.md"
 license = "Apache-2.0"
 authors = [

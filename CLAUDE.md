@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project overview
 
-`ynab_mcp` is a personal, read-only MCP server for [YNAB](https://www.ynab.com/) (You Need A Budget). It exposes budgets/categories/transactions and server-computed daily/weekly/monthly spending summaries as MCP tools, for use from Claude Desktop / Claude Code. No write operations exist or are planned.
+`ynab_mcp` is a personal MCP server for [YNAB](https://www.ynab.com/) (You Need A Budget). It exposes budgets/categories/transactions and server-computed daily/weekly/monthly spending summaries as MCP tools, for use from Claude Desktop / Claude Code. The only writes are category assignments (budgeted) and category targets, behind a two-step preview/apply flow that runs only when `YNAB_ALLOW_WRITE=1`.
 
 Source of truth for requirements/design: `docs/requirements.ja.md` and `docs/design.ja.md` (Japanese = authoritative; the `.en.md` counterparts are LLM-input snapshots only, not to be edited independently).
 
@@ -28,11 +28,16 @@ Source of truth for requirements/design: `docs/requirements.ja.md` and `docs/des
 - `src/ynab_mcp/cache.py` — in-process dict-based TTL cache, no persistence.
 - `src/ynab_mcp/aggregations.py` — pure functions only (period range resolution, transfer exclusion, category summarization, monthly-budget pace proration). Covered by `tests/test_aggregations.py`.
 - `src/ynab_mcp/tools.py` — the tools (`list_budgets`, `get_categories`, `list_accounts`, `list_transactions`, `get_period_summary`); glues `client` + `aggregations`, contains no aggregation logic of its own. Output shaping is covered by `tests/test_tools.py` with a fake client.
+- `src/ynab_mcp/writes.py` — pure parts of the write flow: building assignment/target plans from fresh YNAB data, the snapshot compared at apply time (`find_drift`), the in-process single-use confirmation-token store (`PendingStore`, 10 min TTL), and the JSONL change log. Covered by `tests/test_writes.py`.
+- `src/ynab_mcp/write_tools.py` — `preview_assignments` / `preview_targets` / `apply_budget_changes`. Covered by `tests/test_write_tools.py`, which runs the real `YnabClient` against an `httpx.MockTransport` fake YNAB.
 - `src/ynab_mcp/prompts.py` — `daily_review` / `weekly_review` / `monthly_review` prompt templates.
 
 ## Conventions / constraints
 
-- Read-only: never add write tools (category/budget/transaction mutation) without first updating `docs/requirements.ja.md`.
+- Writes are limited to assignments and targets (`docs/requirements.ja.md` 4.4). Never add other write tools (transactions, category/group/account mutation) without first updating the requirements.
+- Every write goes through preview → token → apply. Apply re-reads with `fresh=True` and refuses if the snapshot (target categories' budgeted/goal fields, and the month's `to_be_budgeted`) changed. Writes are gated twice: `_require_write()` in the tools and `allow_write` in `YnabClient._patch`. `_patch` clears the whole cache.
+- Never run a real apply against YNAB from tests or scripts; previews against real data are fine (they only GET).
+- The API spec now names paths `/plans/{plan_id}/...`; this code still uses `/budgets/...`, which works.
 - `budget_id` is optional on every tool; resolution order is explicit arg → `YNAB_DEFAULT_BUDGET_ID` → sole budget if only one exists → error asking the caller to specify one.
 - `get_categories` returns a list of groups when `month` is omitted, and a dict (`month`, `to_be_budgeted`, `category_groups`) when it is given. The month view also includes hidden categories that carry amounts, so it reconciles with the YNAB app.
 - Amounts are always returned as both `_milliunits` (YNAB's native unit) and a currency-converted value.

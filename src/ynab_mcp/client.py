@@ -8,38 +8,66 @@ from .config import Settings
 YNAB_BASE_URL = "https://api.ynab.com/v1"
 
 
+WRITE_DISABLED_MESSAGE = (
+    "書き込みは無効です。予算の割り当て・目標を変更するには、"
+    "環境変数 YNAB_ALLOW_WRITE=1 を設定してMCPサーバーを再起動してください。"
+)
+
+
 class YnabApiError(Exception):
     """人間向けメッセージに変換済みのYNAB APIエラー。"""
 
 
 class YnabClient:
-    def __init__(self, settings: Settings, cache: TTLCache | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        cache: TTLCache | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ):
         self._settings = settings
         self._cache = cache or TTLCache(default_ttl=settings.cache_ttl_seconds)
         self._http = httpx.AsyncClient(
             base_url=YNAB_BASE_URL,
             headers={"Authorization": f"Bearer {settings.api_token}"},
             timeout=10.0,
+            transport=transport,
         )
 
     async def aclose(self) -> None:
         await self._http.aclose()
 
-    async def _get(self, path: str, params: dict[str, Any] | None = None) -> dict:
+    async def _get(
+        self, path: str, params: dict[str, Any] | None = None, fresh: bool = False
+    ) -> dict:
+        """GETする。fresh=True ならキャッシュを読まずにAPIを叩く(結果はキャッシュに入れる)。"""
         cache_key = (path, tuple(sorted((params or {}).items())))
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            return cached
+        if not fresh:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                return cached
+        data = await self._send("GET", path, params=params)
+        self._cache.set(cache_key, data)
+        return data
+
+    async def _patch(self, path: str, body: dict) -> dict:
+        """PATCHする。書き込みが有効なときだけ通す。成否にかかわらずキャッシュを捨てる。"""
+        if not self._settings.allow_write:
+            raise YnabApiError(WRITE_DISABLED_MESSAGE)
         try:
-            resp = await self._http.get(path, params=params)
+            return await self._send("PATCH", path, json=body)
+        finally:
+            self._cache.clear()
+
+    async def _send(self, method: str, path: str, **kwargs: Any) -> dict:
+        try:
+            resp = await self._http.request(method, path, **kwargs)
             resp.raise_for_status()
         except httpx.HTTPStatusError as e:
             raise self._translate_error(e) from e
         except httpx.HTTPError as e:
             raise YnabApiError(f"YNAB APIへの接続に失敗しました: {e}") from e
-        data = resp.json()["data"]
-        self._cache.set(cache_key, data)
-        return data
+        return resp.json()["data"]
 
     @staticmethod
     def _translate_error(e: httpx.HTTPStatusError) -> YnabApiError:
@@ -52,6 +80,12 @@ class YnabClient:
             return YnabApiError(
                 "YNAB APIのレート制限(200/時)に達しました。しばらく待って再試行してください。"
             )
+        if status == 400:
+            try:
+                detail = e.response.json()["error"]["detail"]
+            except (ValueError, KeyError, TypeError):
+                detail = e.response.text[:200]
+            return YnabApiError(f"YNAB APIが変更を受け付けませんでした: {detail}")
         if status == 404:
             return YnabApiError("指定した budget_id / リソースが見つかりません。")
         return YnabApiError(f"YNAB APIエラー (status={status}): {e.response.text[:200]}")
@@ -59,11 +93,24 @@ class YnabClient:
     async def list_budgets(self) -> list[dict]:
         return (await self._get("/budgets"))["budgets"]
 
-    async def get_categories(self, budget_id: str) -> list[dict]:
-        return (await self._get(f"/budgets/{budget_id}/categories"))["category_groups"]
+    async def get_categories(self, budget_id: str, fresh: bool = False) -> list[dict]:
+        return (await self._get(f"/budgets/{budget_id}/categories", fresh=fresh))["category_groups"]
 
-    async def get_month(self, budget_id: str, month: str) -> dict:
-        return (await self._get(f"/budgets/{budget_id}/months/{month}"))["month"]
+    async def get_month(self, budget_id: str, month: str, fresh: bool = False) -> dict:
+        return (await self._get(f"/budgets/{budget_id}/months/{month}", fresh=fresh))["month"]
+
+    async def update_month_category(
+        self, budget_id: str, month: str, category_id: str, budgeted_milliunits: int
+    ) -> dict:
+        """指定月・カテゴリの Assigned(budgeted) を設定する。API が受け付けるのは budgeted だけ。"""
+        path = f"/budgets/{budget_id}/months/{month}/categories/{category_id}"
+        body = {"category": {"budgeted": budgeted_milliunits}}
+        return (await self._patch(path, body))["category"]
+
+    async def update_category(self, budget_id: str, category_id: str, fields: dict) -> dict:
+        """カテゴリの目標(goal_*)などを更新する。fields はそのまま category に入れる。"""
+        path = f"/budgets/{budget_id}/categories/{category_id}"
+        return (await self._patch(path, {"category": fields}))["category"]
 
     async def list_accounts(self, budget_id: str) -> list[dict]:
         return (await self._get(f"/budgets/{budget_id}/accounts"))["accounts"]

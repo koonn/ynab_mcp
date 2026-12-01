@@ -45,11 +45,15 @@ ynab_mcp/
 │   ├── client.py          # YNAB APIクライアント（HTTP + キャッシュ + エラー変換）
 │   ├── cache.py           # プロセス内メモリTTLキャッシュ
 │   ├── aggregations.py    # 期間集計・按分ペース計算（純粋関数、テスト対象）
-│   ├── tools.py           # 各Toolの実装（client + aggregations を束ねる）
+│   ├── tools.py           # 読み取りToolの実装（client + aggregations を束ねる）
+│   ├── writes.py          # 書き込みの計画・照合・確認トークン・記録（HTTPなしの部品）
+│   ├── write_tools.py     # 書き込みTool（preview_* / apply_budget_changes）
 │   └── prompts.py         # daily/weekly/monthly の定型Prompt定義
 └── tests/
     ├── test_aggregations.py   # 集計・ペース計算のユニットテスト（モックデータ）
-    └── test_tools.py          # Tool出力の組み立てのテスト（偽のクライアント）
+    ├── test_tools.py          # Tool出力の組み立てのテスト（偽のクライアント）
+    ├── test_writes.py         # 書き込みの計画・照合・トークンの純粋なテスト
+    └── test_write_tools.py    # 書き込みToolのテスト（httpx.MockTransport で YNAB を偽装）
 ```
 
 - **`aggregations.py` を純粋関数に切り出す**のが設計上の要点。テストは API通信やキャッシュから独立させる。
@@ -103,6 +107,59 @@ ynab_mcp/
 - `GET /budgets/{budget_id}/accounts` を使う。削除済みは除き、閉鎖済みは `closed: true` で含める。
 - 符号は YNAB の生のまま（クレジットカードの未払いはマイナス）。残高は現在値のみで、過去時点の残高は API から取れない。
 
+### 4.6 書き込み Tool（割り当て・目標）
+
+要件は `requirements.ja.md` の 4.4。方針を変えた理由もそこに書いた。
+
+#### 流れ
+
+```
+preview_assignments / preview_targets ──▶ 確認トークン ──(ユーザーが同意)──▶ apply_budget_changes
+   GET(キャッシュを使わない)                  (プロセス内・1回限り・10分)       GET で照合 → PATCH → 記録 → GET で読み直し
+```
+
+- **書き込みの有効化**: `YNAB_ALLOW_WRITE=1` のときだけ動く（`"1"` 以外は無効）。Tool の入口（プレビュー・適用の両方）と、`client.py` の `_patch` の2箇所で確かめる。後者は Tool を経由しない呼び出しへの保険。
+- **使う API**:
+  - 割り当て: `PATCH /budgets/{budget_id}/months/{month}/categories/{category_id}`、本文 `{"category": {"budgeted": <milliunits>}}`。API が受け付けるのは `budgeted` だけ。
+  - 目標: `PATCH /budgets/{budget_id}/categories/{category_id}`、本文 `{"category": {goal_target, goal_target_date, goal_needs_whole_amount, goal_frequency}}`（指定した項目だけ送る）。`goal_target: null` で目標を外す。
+  - 公式の OpenAPI 仕様（v1.92.0 時点）はパスを `/plans/{plan_id}/...` と書いているが、既存の読み取りと同じく旧パス `/budgets/...` を使う（2026-12-01 に実データの GET で動くことを確認）。
+- **API でできないこと**（目標）: 目標の種類のうち `TB`（目標残高）・`TBD`（日付までに目標残高）・`MF`（毎月の積立）・`DEBT` は直接選べない。`goal_frequency` を指定すると周期つきの `NEED` 目標に置き換わり、指定しなければ既存の目標の種類のまま額・日付だけが変わる（目標が無いカテゴリに `goal_target` だけ送ると月次の `NEED` が作られる。Credit Card Payment カテゴリでは `MF`、ローン口座のカテゴリでは `DEBT`）。`goal_day`（曜日・日）や「Snooze」も設定できない。Credit Card Payment カテゴリとローン口座のカテゴリには `goal_frequency` / `goal_needs_whole_amount` が使えない。これらは YNAB 側の制約で、Tool は API のエラー（400）をそのまま日本語で返す。
+
+#### `preview_assignments`
+
+- 入力: `month`、`changes: [{category_id, budgeted | budgeted_milliunits | delta | delta_milliunits}]`（金額はどれか1つ）、`budget_id?`
+  - `budgeted` は設定後の額、`delta` は今の額からの増減。増減を受けるのは、移動額の足し引きを LLM にさせないため（要件 5.2）。
+- 出力: `{confirmation_token, expires_in_seconds, kind, budget_id, month, changes: [{category_id, category_name, category_group_name, before, after, difference}], ready_to_assign: {before, after, difference}, warnings, note}`。金額はすべて `*_milliunits` と換算値の両方。
+- Ready to Assign の新しい値は `今の Ready to Assign − Σ(新しい額 − 今の額)` で出す見込み値。`warnings` には割り当てがマイナスになるカテゴリを載せる（YNAB は許すが、意図しないことが多い）。
+- 同じカテゴリの重複・存在しない/削除済みのカテゴリ・金額の指定が0個か2個以上はエラー。
+
+#### `preview_targets`
+
+- 入力: `changes: [{category_id, goal_target | goal_target_milliunits, goal_target_date?, goal_needs_whole_amount?, goal_frequency?, clear_target?}]`、`budget_id?`
+- 出力: `{confirmation_token, ..., changes: [{category_id, category_name, category_group_name, before: {goal_type, goal_target, goal_target_date, goal_needs_whole_amount, goal_cadence, goal_cadence_frequency, goal_day}, requested: {送る項目}}]}`
+- API の制約のうち手元で分かるもの（負の目標額、`goal_frequency` に `goal_target` が無い、`yearly` に日付が無い、`weekly` に日付がある、`clear_target` と他の項目の同時指定）は、プレビューの時点で弾く。
+
+#### `apply_budget_changes`
+
+1. トークンを取り出す（取り出した時点で使用済み。照合で止まった場合も再利用できない）。
+2. 記録ファイルに追記できることを確かめる（記録できないなら書かない）。
+3. キャッシュを使わずに読み直し、プレビュー時の控えと照合する。控えは、割り当てなら対象カテゴリの `budgeted` とその月の `to_be_budgeted`、目標なら対象カテゴリの `goal_*` 7項目。1つでも違えば、何も書かずに「変わった項目」を添えてエラーを返す。
+4. 1件ずつ PATCH し、成功するたびに記録へ1行追記する。途中で失敗したら残りは書かず、適用済みのカテゴリ名を添えてエラーを返す（YNAB API に複数カテゴリをまとめて書くトランザクションは無い）。
+5. キャッシュを使わずに読み直し、反映後の値（割り当てなら `now` と `matches_request`、目標なら `now`）を返す。
+
+- Ready to Assign の変化を照合に含めるのは、別の割り当てや収入の取引で変わっていると、プレビューで見せた「Ready to Assign がどうなるか」が嘘になるため。収入が入っただけでも止まるが、プレビューし直せば済む。
+
+#### 確認トークン
+
+- `secrets.token_urlsafe(16)`。プロセス内の辞書（`server.py` の `AppContext.pending`）にだけ持ち、永続化しない。サーバーを再起動すると失効する。
+- トークンの発行は「ユーザーが同意した」ことの証明にはならない。同意を取るのはクライアント側 LLM の役目で、Tool の説明文と出力の `note` で「ユーザーに見せて同意を得てから適用する」と指示する。この仕組みが防ぐのは、**プレビューを経ない書き込み**と**古いプレビューでの上書き**。
+
+#### 記録ファイル
+
+- 既定 `~/.local/state/ynab-mcp/changes.jsonl`（`YNAB_MCP_WRITE_LOG` で変更可）。リポジトリの外に置く（家計の実データを誤ってコミットしないため）。
+- JSON Lines。1変更1行で、共通の項目は `applied_at`（ローカル時刻・タイムゾーンつき）, `kind`（`assignment` / `target`）, `budget_id`, `month`（目標は `null`）, `category_id`, `category_name`。割り当ては `before_milliunits` / `after_milliunits`、目標は `before`（`goal_*` 7項目）/ `after`（送った項目）。
+- 追記のみ。ローテーションはしない（個人利用で1行は数百バイト）。
+
 ## 5. 集計ロジック（`aggregations.py`）
 
 ### 5.1 期間レンジの決定
@@ -129,6 +186,8 @@ ynab_mcp/
 - キー: エンドポイント + パラメータ。値: レスポンス。TTL: 数分（設定で調整可、既定300秒程度）。
 - プロセス内の辞書ベース。プロセス終了で消える。永続化しない。
 - 目的はレート制限（200/h）緩和と対話中の連続クエリ高速化。
+- 書き込みのプレビュー・照合・読み直しはキャッシュを読まない（`fresh=True`。結果はキャッシュに入れる）。古い値を「今の額」として見せないため。
+- PATCH の後は、成否にかかわらずキャッシュを全部捨てる。読み取り Tool が書き込み前の値を返さないため。
 
 ## 7. エラーハンドリング（`client.py`）
 
@@ -136,6 +195,7 @@ ynab_mcp/
 |---|---|
 | 401 | 「YNAB APIトークンが無効か期限切れです。`YNAB_API_TOKEN` を確認してください。」 |
 | 429 | 「YNAB APIのレート制限（200/時）に達しました。しばらく待って再試行してください。」 |
+| 400 | 「YNAB APIが変更を受け付けませんでした: <APIの detail>」（書き込みの検証エラー） |
 | 404 | 「指定した budget_id / リソースが見つかりません。」 |
 | その他 | ステータスコードと概要を含む汎用メッセージ |
 
@@ -155,6 +215,15 @@ ynab_mcp/
 }
 ```
 
+### 書き込みの設定
+
+| 環境変数 | 用途 | 既定値 |
+|---|---|---|
+| `YNAB_ALLOW_WRITE` | `1` のときだけ書き込み Tool が動く | 未設定（無効） |
+| `YNAB_MCP_WRITE_LOG` | 書き込みの記録ファイル | `~/.local/state/ynab-mcp/changes.jsonl` |
+
+- 環境変数は MCP サーバーの起動時に引き継がれるので、変えたらクライアント側で MCP サーバーを再接続（再起動）する。
+
 ### Claude Desktop
 
 - 設定ファイルの `mcpServers` に同様のエントリを追加（実値はシェル環境変数から）。
@@ -164,7 +233,9 @@ ynab_mcp/
 
 - `tests/test_aggregations.py` で、期間レンジ決定・実績集計・按分ペース計算・`month` の正規化を **モックデータ**で検証する。
 - `tests/test_tools.py` で、Tool の出力の組み立て（絞り込み・グループ構造・後方互換）を **偽のクライアント**で検証する。
-- API通信・キャッシュ・MCP登録は自動テスト対象外（手動確認）。
+- `tests/test_writes.py` で、書き込みの計画づくり（金額の指定・重複・存在しないカテゴリ・目標の組み合わせ）、照合、確認トークンの失効と使い切りを検証する。
+- `tests/test_write_tools.py` で、`httpx.MockTransport` に偽の YNAB を立て、`YnabClient` ごと通して検証する: プレビューは書かない／適用して読み直す／記録が残る／値や Ready to Assign が変わっていたら書かない／トークンの再利用不可／途中失敗の報告／書き込み無効時はプレビュー・適用・クライアント直呼びのどれもエラー。
+- 実際の YNAB への書き込みは自動テストでは行わない。MCP登録は手動確認。
 
 ## 付録: 捨てた選択肢と理由
 
@@ -179,7 +250,11 @@ ynab_mcp/
 | 週次/日次で実績のみ表示 | 「このペースで大丈夫か」が分からず計画目的を満たさない → 按分ペース指標を追加 |
 | delta request + 永続キャッシュ | レート制限到達が稀でコストに見合わない → インメモリのみ |
 | サーバー側でMarkdown整形 | クライアントごとに欲しい形式が異なる → 構造化JSON |
-| Write機能 | 誤操作ガードレール設計がスコープを超える → 対象外 |
+| Write機能（当初） | 誤操作ガードレール設計がスコープを超える → 対象外。**のちに割り当てと目標に限って導入**（理由は要件 4.4） |
+| 書き込みを1段で行う（確認なし） | LLM が相談の途中で書いてしまう・古い値に上書きする → プレビューと適用の2段階 |
+| 確認トークンにプレビュー内容のハッシュを使う（状態を持たない） | 期限・使い切りを表せない → プロセス内の保管庫 |
+| 書き込みの記録をリポジトリ内に置く | 家計の実データを誤ってコミットしうる → `~/.local/state/` |
+| 取引の作成・編集・削除 | 今回の目的（月の割り当てを一緒に埋める）に要らない → 対象外のまま |
 | CI・カバレッジ整備 | 個人用小規模ツールにオーバースペック → ロジックのみユニットテスト |
 | bilingual単一ファイル | 役割分担（ja=正 / en=LLM入力）を明確化 → 言語別ファイル |
 
