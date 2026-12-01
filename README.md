@@ -1,8 +1,8 @@
 # ynab-mcp
 
-[YNAB](https://www.ynab.com/)（You Need A Budget）の家計データをRead-onlyで読み取る個人用MCPサーバー。Claude Desktop / Claude CodeからDaily/Weekly/Monthlyの支出振り返り・計画支援に使う。
+[YNAB](https://www.ynab.com/)（You Need A Budget）の家計データを読み取る個人用MCPサーバー。Claude Desktop / Claude CodeからDaily/Weekly/Monthlyの支出振り返り・計画支援に使う。
 
-書き込み機能は一切なし。詳細な要件・設計は `docs/requirements.ja.md` / `docs/design.ja.md` を参照（日本語版が正）。
+書き込みは**予算の割り当て（Assigned）と目標（ターゲット）だけ**で、確認つきの2段階、かつ `YNAB_ALLOW_WRITE=1` を設定したときだけ動く（下の「書き込み」）。取引の作成・編集・削除はできない。詳細な要件・設計は `docs/requirements.ja.md` / `docs/design.ja.md` を参照（日本語版が正）。
 
 ## セットアップ
 
@@ -24,6 +24,8 @@ export YNAB_API_TOKEN="your-personal-access-token"
 | `YNAB_DEFAULT_BUDGET_ID` | Budgetが複数ある場合の既定budget_id | なし(単一Budgetなら自動解決) |
 | `YNAB_MCP_CACHE_TTL` | プロセス内キャッシュのTTL(秒) | 300 |
 | `YNAB_MCP_WEEK_START` | 週の開始曜日(0=月曜) | 0 |
+| `YNAB_ALLOW_WRITE` | `1` のときだけ書き込みToolが動く | 未設定(無効) |
+| `YNAB_MCP_WRITE_LOG` | 書き込みの記録ファイル | `~/.local/state/ynab-mcp/changes.jsonl` |
 
 ## 動作確認
 
@@ -47,7 +49,7 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
     "ynab": {
       "command": "uv",
       "args": ["run", "--directory", "/path/to/ynab_mcp", "ynab-mcp"],
-      "env": { "YNAB_API_TOKEN": "${YNAB_API_TOKEN}" }
+      "env": { "YNAB_API_TOKEN": "${YNAB_API_TOKEN}", "YNAB_ALLOW_WRITE": "0" }
     }
   }
 }
@@ -60,6 +62,45 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 - `list_accounts(budget_id?)` — 口座一覧と現在の残高
 - `list_transactions(budget_id?, since_date?, until_date?, category_id?, type?)` — 取引明細
 - `get_period_summary(period, budget_id?, date?)` — 期間別の支出実績+月次予算からの按分ペース(参考値)
+
+### 書き込み（割り当て・目標）
+
+- `preview_assignments(month, changes, budget_id?)` — 指定月の割り当て変更をプレビューする。今の額 → 新しい額、Ready to Assign の変化（見込み）を返し、確認トークンを発行する。**書き込まない**
+- `preview_targets(changes, budget_id?)` — カテゴリの目標変更をプレビューし、確認トークンを発行する。**書き込まない**
+- `apply_budget_changes(confirmation_token)` — トークンの変更を書き込み、読み直した値を返す
+
+`changes` の例（食費から娯楽へ5,000円移す）:
+
+```json
+[{"category_id": "<食費のid>", "delta": -5000}, {"category_id": "<娯楽のid>", "delta": 5000}]
+```
+
+金額は `budgeted`（設定後の額）か `delta`（増減）で、通貨単位か `*_milliunits` のどちらか1つを指定する。
+
+## 書き込み
+
+方針: 当初は Read-only だったが、**毎月の割り当てを家計アシスタントと相談しながら埋めたい**という理由ができたので、割り当てと目標に限って書き込みを入れた（理由とガードレールの詳細は `docs/requirements.ja.md` 4.4）。
+
+ガードレール:
+
+1. **有効にしたときだけ動く**。`YNAB_ALLOW_WRITE=1` が無いと、プレビューを含む書き込みToolはエラーを返す
+2. **プレビュー → 適用の2段階**。適用には、プレビューで発行した確認トークン（1回限り・10分で失効）が要る
+3. **古いプレビューで上書きしない**。プレビュー後に対象カテゴリの額・目標、またはその月の Ready to Assign が変わっていたら、何も書かずに止める
+4. **適用後に読み直して**、反映された値を返す
+5. **記録を残す**。適用した変更を `~/.local/state/ynab-mcp/changes.jsonl`（`YNAB_MCP_WRITE_LOG` で変更可）に1行ずつ追記する。リポジトリの外なので、家計の実データがコミットされることはない
+
+有効にする手順:
+
+- Claude Code: シェルで `export YNAB_ALLOW_WRITE=1` してから Claude Code を起動する（`.mcp.json` が `${YNAB_ALLOW_WRITE:-0}` で引き継ぐ）。起動済みなら `/mcp` からサーバーを再接続する
+- Claude Desktop: 設定ファイルの `env` で `"YNAB_ALLOW_WRITE": "1"` にして、Claude Desktop を再起動する
+
+記録の確認:
+
+```bash
+tail -n 5 ~/.local/state/ynab-mcp/changes.jsonl
+```
+
+目標について API でできないこと: 目標の種類（目標残高・日付までの目標残高・毎月の積立など）を直接選ぶこと、`goal_day`（曜日・日）や Snooze の設定。`goal_frequency` を指定すると周期つきの「Needed for spending」目標に置き換わる。
 
 ## 提供するPrompt
 

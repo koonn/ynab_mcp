@@ -1,16 +1,18 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from mcp.server.fastmcp import FastMCP
 
 from .client import YnabClient
 from .config import load_settings
+from .writes import PendingStore
 
 
 @dataclass
 class AppContext:
     client: YnabClient
+    pending: PendingStore = field(default_factory=PendingStore)
 
 
 @asynccontextmanager
@@ -24,7 +26,7 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
 
 mcp = FastMCP("ynab-mcp", lifespan=lifespan)
 
-from . import prompts, tools  # noqa: E402,F401
+from . import prompts, tools, write_tools  # noqa: E402,F401
 
 
 def main() -> None:

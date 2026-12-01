@@ -2,9 +2,13 @@
   "mcpServers": {
     "ynab": {
       "command": "uv",
-      "args": ["run", "ynab-mcp"],
+      "args": [
+        "run",
+        "ynab-mcp"
+      ],
       "env": {
-        "YNAB_API_TOKEN": "${YNAB_API_TOKEN}"
+        "YNAB_API_TOKEN": "${YNAB_API_TOKEN}",
+        "YNAB_ALLOW_WRITE": "${YNAB_ALLOW_WRITE:-0}"
       }
     }
   }
