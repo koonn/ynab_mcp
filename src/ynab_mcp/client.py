@@ -9,7 +9,7 @@ YNAB_BASE_URL = "https://api.ynab.com/v1"
 
 
 WRITE_DISABLED_MESSAGE = (
-    "書き込みは無効です。予算の割り当て・目標を変更するには、"
+    "書き込みは無効です。予算の割り当て・目標の変更や予定取引の削除をするには、"
     "環境変数 YNAB_ALLOW_WRITE=1 を設定してMCPサーバーを再起動してください。"
 )
 
@@ -56,6 +56,15 @@ class YnabClient:
             raise YnabApiError(WRITE_DISABLED_MESSAGE)
         try:
             return await self._send("PATCH", path, json=body)
+        finally:
+            self._cache.clear()
+
+    async def _delete(self, path: str) -> dict:
+        """DELETEする。書き込みが有効なときだけ通す。成否にかかわらずキャッシュを捨てる。"""
+        if not self._settings.allow_write:
+            raise YnabApiError(WRITE_DISABLED_MESSAGE)
+        try:
+            return await self._send("DELETE", path)
         finally:
             self._cache.clear()
 
@@ -126,3 +135,15 @@ class YnabClient:
         return (await self._get(f"/budgets/{budget_id}/transactions", params=params or None))[
             "transactions"
         ]
+
+    async def list_scheduled_transactions(self, budget_id: str, fresh: bool = False) -> list[dict]:
+        """予定取引の一覧。削除済みは除く。"""
+        data = await self._get(f"/budgets/{budget_id}/scheduled_transactions", fresh=fresh)
+        return [t for t in data["scheduled_transactions"] if not t.get("deleted")]
+
+    async def delete_scheduled_transaction(
+        self, budget_id: str, scheduled_transaction_id: str
+    ) -> dict:
+        """予定取引を1件削除する(元に戻せない)。"""
+        path = f"/budgets/{budget_id}/scheduled_transactions/{scheduled_transaction_id}"
+        return (await self._delete(path))["scheduled_transaction"]

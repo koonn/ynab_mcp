@@ -11,7 +11,14 @@ import pytest
 from ynab_mcp.client import YnabApiError, YnabClient
 from ynab_mcp.config import load_settings
 from ynab_mcp.server import mcp  # noqa: F401  (toolsより先にimportして循環を避ける)
-from ynab_mcp.write_tools import apply_budget_changes, preview_assignments, preview_targets
+from ynab_mcp.tools import list_scheduled_transactions
+from ynab_mcp.write_tools import (
+    apply_budget_changes,
+    apply_delete_scheduled_transaction,
+    preview_assignments,
+    preview_delete_scheduled_transaction,
+    preview_targets,
+)
 from ynab_mcp.writes import ChangeRequestError, PendingStore
 
 MONTH = "2026-12-01"
@@ -28,6 +35,12 @@ class FakeYnab:
             "rent": self._category("rent", "家賃", 80_000_000, goal_type="NEED"),
         }
         self.patches: list[tuple[str, dict]] = []
+        self.deletes: list[str] = []
+        self.scheduled = {
+            "s1": self._scheduled("s1", "解約済みサブスク", -980_000),
+            "s2": self._scheduled("s2", "家賃", -80_000_000),
+        }
+        self.ignore_delete = False
         self.fail_patch_for: str | None = None
 
     @staticmethod
@@ -51,8 +64,45 @@ class FakeYnab:
             "goal_day": None,
         }
 
+    @staticmethod
+    def _scheduled(sid, payee, amount):
+        return {
+            "id": sid,
+            "date_first": "2026-01-15",
+            "date_next": "2026-12-15",
+            "frequency": "monthly",
+            "amount": amount,
+            "memo": "メモ",
+            "flag_color": None,
+            "account_id": "acc1",
+            "account_name": "クレカ",
+            "payee_id": f"p-{sid}",
+            "payee_name": payee,
+            "category_id": "fun",
+            "category_name": "娯楽",
+            "transfer_account_id": None,
+            "deleted": False,
+            "subtransactions": [],
+        }
+
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/v1")
+        if request.method == "GET" and path == "/budgets/b1/scheduled_transactions":
+            # 実 YNAB は削除済みも返しうる。deleted: true のものも混ぜて返す
+            items = [dict(t) for t in self.scheduled.values()]
+            return httpx.Response(200, json={"data": {"scheduled_transactions": items}})
+        if request.method == "DELETE":
+            sid = path.rsplit("/", 1)[-1]
+            if not path.startswith("/budgets/b1/scheduled_transactions/") or (
+                sid not in self.scheduled
+            ):
+                return httpx.Response(404, json={"error": {"detail": "not found"}})
+            self.deletes.append(sid)
+            if not self.ignore_delete:
+                self.scheduled[sid]["deleted"] = True
+            return httpx.Response(
+                200, json={"data": {"scheduled_transaction": dict(self.scheduled[sid])}}
+            )
         if request.method == "GET" and path == f"/budgets/b1/months/{MONTH}":
             month = {
                 "month": MONTH,
@@ -286,3 +336,200 @@ class TestWriteDisabled:
         with pytest.raises(YnabApiError, match="YNAB_ALLOW_WRITE=1"):
             run(apply_budget_changes(ctx, confirmation_token=token))
         assert ynab.patches == []
+
+
+# --- 予定取引の削除 -----------------------------------------------------------------
+
+
+def preview_delete(ctx, sid="s1"):
+    return run(
+        preview_delete_scheduled_transaction(ctx, scheduled_transaction_id=sid, budget_id="b1")
+    )
+
+
+class TestListScheduledTransactions:
+    def test_returns_fields_and_skips_deleted(self, ctx, ynab):
+        ynab.scheduled["s2"]["deleted"] = True
+        result = run(list_scheduled_transactions(ctx, budget_id="b1"))
+        assert [t["id"] for t in result] == ["s1"]
+        t = result[0]
+        assert t["date_next"] == "2026-12-15"
+        assert t["frequency"] == "monthly"
+        assert t["payee_name"] == "解約済みサブスク"
+        assert t["amount_milliunits"] == -980_000
+        assert t["amount"] == -980.0
+        assert (t["account_name"], t["category_name"], t["memo"]) == ("クレカ", "娯楽", "メモ")
+
+
+class TestPreviewDeleteScheduled:
+    def test_shows_all_fields_without_deleting(self, ctx, ynab):
+        result = preview_delete(ctx)
+        assert ynab.deletes == []
+        assert result["confirmation_token"]
+        assert result["irreversible"] is True
+        shown = result["scheduled_transaction"]
+        assert shown["id"] == "s1"
+        assert shown["payee_name"] == "解約済みサブスク"
+        assert shown["amount_milliunits"] == -980_000
+        assert shown["account_id"] == "acc1"
+        assert "同意" in result["note"] and "元に戻せない" in result["note"]
+
+    def test_unknown_id_is_an_error(self, ctx, ynab):
+        with pytest.raises(ChangeRequestError, match="見つかりません"):
+            preview_delete(ctx, "nope")
+
+    def test_already_deleted_is_not_found(self, ctx, ynab):
+        ynab.scheduled["s1"]["deleted"] = True
+        with pytest.raises(ChangeRequestError, match="見つかりません"):
+            preview_delete(ctx)
+
+    def test_requires_write_enabled(self, ctx, ynab, monkeypatch):
+        monkeypatch.setenv("YNAB_ALLOW_WRITE", "0")
+        with pytest.raises(YnabApiError, match="書き込みは無効"):
+            preview_delete(ctx)
+
+
+class TestApplyDeleteScheduled:
+    def test_deletes_rereads_and_logs_full_record(self, ctx, ynab, env):
+        token = preview_delete(ctx)["confirmation_token"]
+        result = run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))
+
+        assert ynab.deletes == ["s1"]
+        assert result["applied"] is True
+        assert result["confirmed_gone"] is True
+        assert result["deleted"]["payee_name"] == "解約済みサブスク"
+        assert "warning" not in result
+        assert "s2" in ynab.scheduled and not ynab.scheduled["s2"]["deleted"]
+
+        (record,) = read_log(env)
+        assert record["kind"] == "scheduled_transaction_delete"
+        assert record["budget_id"] == "b1"
+        assert record["applied_at"]
+        logged = record["scheduled_transaction"]
+        assert logged["id"] == "s1"
+        for key in (
+            "date_first",
+            "date_next",
+            "frequency",
+            "amount",
+            "memo",
+            "account_id",
+            "payee_id",
+            "payee_name",
+            "category_id",
+            "category_name",
+            "flag_color",
+            "transfer_account_id",
+            "subtransactions",
+        ):
+            assert key in logged
+        assert logged["amount"] == -980_000
+
+    def test_logs_subtransactions(self, ctx, ynab, env):
+        ynab.scheduled["s1"]["subtransactions"] = [
+            {
+                "id": "x1",
+                "amount": -500_000,
+                "memo": None,
+                "payee_id": None,
+                "payee_name": None,
+                "category_id": "food",
+                "category_name": "食費",
+                "transfer_account_id": None,
+                "deleted": False,
+            },
+        ]
+        token = preview_delete(ctx)["confirmation_token"]
+        run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))
+        subs = read_log(env)[0]["scheduled_transaction"]["subtransactions"]
+        assert [(s["id"], s["amount"], s["category_id"]) for s in subs] == [
+            ("x1", -500_000, "food")
+        ]
+
+    def test_refuses_when_changed_after_preview(self, ctx, ynab, env):
+        token = preview_delete(ctx)["confirmation_token"]
+        ynab.scheduled["s1"]["amount"] = -1_000_000  # 1項目だけ変わった
+
+        with pytest.raises(YnabApiError, match="何も書き込まずに中止"):
+            run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))
+        assert ynab.deletes == []
+        assert not env.exists() or read_log(env) == []
+
+    def test_refuses_when_memo_changed_after_preview(self, ctx, ynab):
+        token = preview_delete(ctx)["confirmation_token"]
+        ynab.scheduled["s1"]["memo"] = "更新"
+        with pytest.raises(YnabApiError, match="何も書き込まずに中止"):
+            run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))
+        assert ynab.deletes == []
+
+    def test_refuses_when_target_gone_after_preview(self, ctx, ynab):
+        token = preview_delete(ctx)["confirmation_token"]
+        ynab.scheduled["s1"]["deleted"] = True  # 別の場所で先に消された
+        with pytest.raises(YnabApiError, match="何も書き込まずに中止"):
+            run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))
+        assert ynab.deletes == []
+
+    def test_reads_fresh_not_cache(self, ctx, ynab):
+        client = ctx.request_context.lifespan_context.client
+        token = preview_delete(ctx)["confirmation_token"]
+        run(client.list_scheduled_transactions("b1"))  # キャッシュに今の値を入れる
+        ynab.scheduled["s1"]["date_next"] = "2027-01-15"
+        with pytest.raises(YnabApiError, match="何も書き込まずに中止"):
+            run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))
+        assert ynab.deletes == []
+
+    def test_warns_when_still_present_after_delete(self, ctx, ynab):
+        ynab.ignore_delete = True
+        token = preview_delete(ctx)["confirmation_token"]
+        result = run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))
+        assert result["confirmed_gone"] is False
+        assert "残っている" in result["warning"]
+
+    def test_token_is_single_use(self, ctx, ynab):
+        token = preview_delete(ctx)["confirmation_token"]
+        run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))
+        with pytest.raises(ChangeRequestError, match="確認トークンが無効"):
+            run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))
+        assert ynab.deletes == ["s1"]
+
+    def test_token_expires(self, ctx, ynab):
+        now = [0.0]
+        ctx.request_context.lifespan_context.pending = PendingStore(clock=lambda: now[0])
+        token = preview_delete(ctx)["confirmation_token"]
+        now[0] = 601.0
+        with pytest.raises(ChangeRequestError, match="確認トークンが無効"):
+            run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))
+        assert ynab.deletes == []
+
+    def test_unknown_token(self, ctx, ynab):
+        with pytest.raises(ChangeRequestError, match="確認トークンが無効"):
+            run(apply_delete_scheduled_transaction(ctx, confirmation_token="bogus"))
+
+    def test_assignment_token_cannot_delete(self, ctx, ynab):
+        token = preview_move(ctx)["confirmation_token"]
+        with pytest.raises(ChangeRequestError, match="種類"):
+            run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))
+        assert ynab.deletes == []
+        # 断られてもトークンは消費されず、正しい適用 Tool では使える
+        assert run(apply_budget_changes(ctx, confirmation_token=token))["applied"] is True
+
+    def test_delete_token_cannot_apply_budget_changes(self, ctx, ynab):
+        token = preview_delete(ctx)["confirmation_token"]
+        with pytest.raises(ChangeRequestError, match="種類"):
+            run(apply_budget_changes(ctx, confirmation_token=token))
+        assert ynab.deletes == [] and ynab.patches == []
+        assert run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))["applied"]
+
+    def test_requires_write_enabled(self, ctx, ynab, monkeypatch):
+        token = preview_delete(ctx)["confirmation_token"]
+        monkeypatch.setenv("YNAB_ALLOW_WRITE", "0")
+        with pytest.raises(YnabApiError, match="書き込みは無効"):
+            run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))
+        assert ynab.deletes == []
+
+    def test_client_refuses_delete_when_write_disabled(self, ynab, env, monkeypatch):
+        monkeypatch.setenv("YNAB_ALLOW_WRITE", "0")
+        client = YnabClient(load_settings(), transport=httpx.MockTransport(ynab.handler))
+        with pytest.raises(YnabApiError, match="書き込みは無効"):
+            run(client.delete_scheduled_transaction("b1", "s1"))
+        assert ynab.deletes == []

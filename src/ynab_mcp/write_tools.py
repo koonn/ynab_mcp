@@ -1,11 +1,15 @@
-"""予算の割り当て・目標を書き込む Tool(確認つき2段階)。
+"""予算の割り当て・目標の書き込みと、予定取引の削除の Tool(確認つき2段階)。
 
 1. preview_assignments / preview_targets: 何も書かずに「今の値 → 新しい値」を返し、
    確認トークンを発行する。
 2. apply_budget_changes: トークンを受け取り、プレビュー後に YNAB 側が変わっていないことを
    確かめてから書く。
 
-どれも環境変数 YNAB_ALLOW_WRITE=1 のときだけ動く。取引の作成・編集・削除は扱わない。
+予定取引の削除は別の組: preview_delete_scheduled_transaction → apply_delete_scheduled_transaction。
+確認トークンは種類ごとに別で、割り当て・目標のトークンでは削除できず、逆もできない。
+
+どれも環境変数 YNAB_ALLOW_WRITE=1 のときだけ動く。記録済みの取引・カテゴリ・口座・予算の削除や、
+予定取引の作成・編集は扱わない。
 """
 
 from typing import Literal, NotRequired, TypedDict
@@ -170,12 +174,19 @@ async def apply_budget_changes(ctx: Context, confirmation_token: str) -> dict:
     """
     _require_write()
     settings = load_settings()
-    pending = _pending(ctx).take(confirmation_token)
+    pending = _pending(ctx).take(confirmation_token, kinds=("assignments", "targets"))
     client = _client(ctx)
     writes.ensure_log_writable(settings.write_log_path)
     if pending.kind == "assignments":
         return await _apply_assignments(client, pending, settings.write_log_path)
     return await _apply_targets(client, pending, settings.write_log_path)
+
+
+DELETE_NOTE = (
+    "まだ何も削除していない。この内容(消す対象の全項目)をユーザーに見せ、明示的な同意を得てから "
+    "apply_delete_scheduled_transaction に confirmation_token を渡すこと。"
+    "削除は元に戻せない。同意が無ければ適用しない。"
+)
 
 
 def _drift_error(drift: list[dict]) -> YnabApiError:
@@ -298,3 +309,102 @@ async def _apply_targets(client: YnabClient, pending: writes.PendingPlan, log_pa
             for i in plan["items"]
         ],
     }
+
+
+# --- 予定取引の削除 -----------------------------------------------------------------
+
+
+def _scheduled_view(state: dict) -> dict:
+    """予定取引の全項目を返却用に整える(金額は milliunits と通貨の両方)。"""
+    view = dict(state)
+    view.update(_amounts(state, "amount"))
+    view["subtransactions"] = [
+        {**sub, **_amounts(sub, "amount")} for sub in state["subtransactions"]
+    ]
+    return view
+
+
+@mcp.tool()
+async def preview_delete_scheduled_transaction(
+    ctx: Context, scheduled_transaction_id: str, budget_id: str | None = None
+) -> dict:
+    """[書き込み・1段目] 予定取引1件の削除をプレビューし、確認トークンを発行する。
+
+    何も削除しない。消す対象の全項目(次の日付・頻度・金額・支払先・カテゴリ・口座・メモ・分割)と
+    確認トークンを返す。1回に1件だけ。対象の id は list_scheduled_transactions で調べる。
+    結果をユーザーに見せて明示的な同意を得てから apply_delete_scheduled_transaction を呼ぶこと。
+    削除は元に戻せない(YNAB の API に復元は無い)。
+    """
+    _require_write()
+    client = _client(ctx)
+    resolved_budget_id = await _resolve_budget_id(client, budget_id)
+    scheduled = await client.list_scheduled_transactions(resolved_budget_id, fresh=True)
+    plan = writes.plan_scheduled_delete(scheduled, scheduled_transaction_id)
+
+    token = _pending(ctx).issue(
+        writes.PendingPlan("scheduled_delete", resolved_budget_id, None, plan)
+    )
+    return {
+        "confirmation_token": token,
+        "expires_in_seconds": writes.TOKEN_TTL_SECONDS,
+        "kind": "scheduled_delete",
+        "budget_id": resolved_budget_id,
+        "scheduled_transaction": _scheduled_view(plan["item"]),
+        "irreversible": True,
+        "note": DELETE_NOTE,
+    }
+
+
+@mcp.tool()
+async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: str) -> dict:
+    """[書き込み・2段目] プレビューで発行した確認トークンの予定取引を YNAB から削除する。
+
+    ユーザーがプレビュー内容に明示的に同意したときだけ呼ぶこと。削除は元に戻せない。
+    トークンは1回限り・10分で失効。割り当て・目標用のトークン(apply_budget_changes 用)は使えない。
+    直前にキャッシュを使わず読み直し、プレビュー時から1項目でも変わっていたら何も消さずに止める。
+    削除の後に読み直し、消えたことを確かめて返す。消した全項目は変更記録に残す。
+    """
+    _require_write()
+    settings = load_settings()
+    pending = _pending(ctx).take(confirmation_token, kinds=("scheduled_delete",))
+    client = _client(ctx)
+    writes.ensure_log_writable(settings.write_log_path)
+
+    budget_id, plan = pending.budget_id, pending.plan
+    item = plan["item"]
+    current = await client.list_scheduled_transactions(budget_id, fresh=True)
+    drift = writes.find_drift(plan["snapshot"], writes.scheduled_snapshot(current, item["id"]))
+    if drift:
+        raise _drift_error(drift)
+
+    await client.delete_scheduled_transaction(budget_id, item["id"])
+
+    log_error = None
+    try:
+        writes.append_log(
+            settings.write_log_path,
+            {
+                "kind": "scheduled_transaction_delete",
+                "budget_id": budget_id,
+                "scheduled_transaction": item,
+            },
+        )
+    except OSError as e:
+        log_error = f"削除後に変更記録へ書けませんでした: {e}"
+
+    reread = await client.list_scheduled_transactions(budget_id, fresh=True)
+    gone = writes.find_scheduled(reread, item["id"]) is None
+    result = {
+        "applied": True,
+        "kind": "scheduled_delete",
+        "budget_id": budget_id,
+        "deleted": _scheduled_view(item),
+        "confirmed_gone": gone,
+    }
+    if log_error:
+        result["log_error"] = log_error
+    if not gone:
+        result["warning"] = (
+            "削除を送ったが、読み直すと予定取引がまだ残っている。YNABで確認すること。"
+        )
+    return result
