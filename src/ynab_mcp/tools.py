@@ -189,6 +189,34 @@ async def list_transactions(
 
 
 @mcp.tool()
+async def list_scheduled_transactions(ctx: Context, budget_id: str | None = None) -> list[dict]:
+    """予定取引(scheduled transaction)の一覧を返す。削除済みは除く。
+
+    id・次の日付・頻度・金額・支払先・カテゴリ・口座・メモを含む。金額の符号はYNABの生のまま
+    (支出はマイナス)。解約済みの定期支払いが残っていないかの確認や、削除の対象 id の特定に使う。
+    """
+    client = _client(ctx)
+    resolved_budget_id = await _resolve_budget_id(client, budget_id)
+    scheduled = await client.list_scheduled_transactions(resolved_budget_id)
+    return [
+        {
+            "id": t["id"],
+            "date_first": t.get("date_first"),
+            "date_next": t.get("date_next"),
+            "frequency": t.get("frequency"),
+            "account_name": t.get("account_name"),
+            "payee_name": t.get("payee_name"),
+            "category_name": t.get("category_name"),
+            "amount_milliunits": t["amount"],
+            "amount": aggregations.milli_to_currency(t["amount"]),
+            "memo": t.get("memo"),
+            "is_split": bool(t.get("subtransactions")),
+        }
+        for t in scheduled
+    ]
+
+
+@mcp.tool()
 async def get_period_summary(
     ctx: Context,
     period: Literal["daily", "weekly", "monthly"],

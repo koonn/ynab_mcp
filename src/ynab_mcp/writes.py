@@ -1,4 +1,4 @@
-"""予算の割り当て・目標を書き込むための、確認つき2段階の部品。
+"""予算の割り当て・目標の書き込みと、予定取引の削除のための、確認つき2段階の部品。
 
 プレビュー(plan_*)で「今の値 → 新しい値」と、適用時に照合する値の控え(snapshot)を作る。
 適用時は同じ控えを取り直して比べ(find_drift)、1つでも違えば書き込まない。
@@ -27,6 +27,32 @@ GOAL_FIELDS = (
     "goal_cadence",
     "goal_cadence_frequency",
     "goal_day",
+)
+# 予定取引の状態として控える項目(削除前の記録にも使う。作り直せるだけの情報)。
+SCHEDULED_FIELDS = (
+    "date_first",
+    "date_next",
+    "frequency",
+    "amount",
+    "memo",
+    "flag_color",
+    "account_id",
+    "account_name",
+    "payee_id",
+    "payee_name",
+    "category_id",
+    "category_name",
+    "transfer_account_id",
+)
+SUBTRANSACTION_FIELDS = (
+    "id",
+    "amount",
+    "memo",
+    "payee_id",
+    "payee_name",
+    "category_id",
+    "category_name",
+    "transfer_account_id",
 )
 GOAL_FREQUENCIES = ("monthly", "weekly", "yearly")
 
@@ -198,6 +224,46 @@ def target_snapshot(category_groups: list[dict], category_ids: list[str]) -> dic
     }
 
 
+# --- 予定取引の削除 ---------------------------------------------------------------
+
+
+def scheduled_state(scheduled: dict) -> dict:
+    """予定取引の全項目(分割を含む)。適用時の照合と、削除前の記録に使う。"""
+    state = {"id": scheduled["id"]}
+    state.update({key: scheduled.get(key) for key in SCHEDULED_FIELDS})
+    state["subtransactions"] = [
+        {key: sub.get(key) for key in SUBTRANSACTION_FIELDS}
+        for sub in scheduled.get("subtransactions") or []
+        if not sub.get("deleted")
+    ]
+    return state
+
+
+def find_scheduled(
+    scheduled_transactions: list[dict], scheduled_transaction_id: str
+) -> dict | None:
+    for scheduled in scheduled_transactions:
+        if scheduled["id"] == scheduled_transaction_id and not scheduled.get("deleted"):
+            return scheduled
+    return None
+
+
+def plan_scheduled_delete(
+    scheduled_transactions: list[dict], scheduled_transaction_id: str
+) -> dict:
+    """予定取引の一覧と id から、削除の計画(消す対象の全項目と照合用の控え)を作る。"""
+    scheduled = find_scheduled(scheduled_transactions, scheduled_transaction_id)
+    if scheduled is None:
+        raise ChangeRequestError(f"予定取引が見つかりません: {scheduled_transaction_id}")
+    state = scheduled_state(scheduled)
+    return {"item": state, "snapshot": {"scheduled_transaction": state}}
+
+
+def scheduled_snapshot(scheduled_transactions: list[dict], scheduled_transaction_id: str) -> dict:
+    scheduled = find_scheduled(scheduled_transactions, scheduled_transaction_id)
+    return {"scheduled_transaction": None if scheduled is None else scheduled_state(scheduled)}
+
+
 # --- 照合 -------------------------------------------------------------------------
 
 
@@ -215,7 +281,7 @@ def find_drift(expected: dict, actual: dict) -> list[dict]:
 
 @dataclass
 class PendingPlan:
-    kind: Literal["assignments", "targets"]
+    kind: Literal["assignments", "targets", "scheduled_delete"]
     budget_id: str
     month: str | None
     plan: dict
@@ -237,15 +303,25 @@ class PendingStore:
         self._plans[token] = pending
         return token
 
-    def take(self, token: str) -> PendingPlan:
-        """トークンの計画を取り出す。取り出した時点で使用済みになる(再利用不可)。"""
+    def take(self, token: str, kinds: tuple[str, ...] | None = None) -> PendingPlan:
+        """トークンの計画を取り出す。取り出した時点で使用済みになる(再利用不可)。
+
+        kinds を渡すと、その種類のトークンだけを受け付ける。違う種類なら取り出さずに断る
+        (トークンは消費しない。正しい適用Toolでなら使える)。
+        """
         self._drop_expired()
-        pending = self._plans.pop(token, None)
+        pending = self._plans.get(token)
         if pending is None:
             raise ChangeRequestError(
                 "確認トークンが無効です(期限切れ・使用済み・サーバー再起動のいずれか)。"
                 "プレビューからやり直してください。"
             )
+        if kinds is not None and pending.kind not in kinds:
+            raise ChangeRequestError(
+                f"この確認トークンは種類({pending.kind})が違うため、このToolでは使えません。"
+                "プレビューを出したToolに対応する適用Toolに渡してください。"
+            )
+        del self._plans[token]
         return pending
 
     def _drop_expired(self) -> None:

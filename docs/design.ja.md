@@ -47,7 +47,7 @@ ynab_mcp/
 │   ├── aggregations.py    # 期間集計・按分ペース計算（純粋関数、テスト対象）
 │   ├── tools.py           # 読み取りToolの実装（client + aggregations を束ねる）
 │   ├── writes.py          # 書き込みの計画・照合・確認トークン・記録（HTTPなしの部品）
-│   ├── write_tools.py     # 書き込みTool（preview_* / apply_budget_changes）
+│   ├── write_tools.py     # 書き込みTool（preview_* / apply_budget_changes / 予定取引の削除）
 │   └── prompts.py         # daily/weekly/monthly の定型Prompt定義
 └── tests/
     ├── test_aggregations.py   # 集計・ペース計算のユニットテスト（モックデータ）
@@ -160,6 +160,22 @@ preview_assignments / preview_targets ──▶ 確認トークン ──(ユー
 - JSON Lines。1変更1行で、共通の項目は `applied_at`（ローカル時刻・タイムゾーンつき）, `kind`（`assignment` / `target`）, `budget_id`, `month`（目標は `null`）, `category_id`, `category_name`。割り当ては `before_milliunits` / `after_milliunits`、目標は `before`（`goal_*` 7項目）/ `after`（送った項目）。
 - 追記のみ。ローテーションはしない（個人利用で1行は数百バイト）。
 
+### 4.7 予定取引の削除 Tool
+
+要件は `requirements.ja.md` の 4.5（2026-12-03 のオーナー決定）。割り当て・目標と同じ確認トークンの保管庫（`PendingStore`）を使うが、種類（`kind="scheduled_delete"`）で分ける。
+
+- `list_scheduled_transactions(budget_id?)`（読み取り）: `GET /budgets/{budget_id}/scheduled_transactions`。削除済みは除く。出力は `[{id, date_first, date_next, frequency, account_name, payee_name, category_name, amount, amount_milliunits, memo, is_split}]`。金額の符号は YNAB の生のまま（支出はマイナス）。
+- `preview_delete_scheduled_transaction(scheduled_transaction_id, budget_id?)`: キャッシュを使わず一覧を読み、対象の全項目（`SCHEDULED_FIELDS` と分割）を控えて確認トークンを発行する。出力は `{confirmation_token, expires_in_seconds, kind, budget_id, scheduled_transaction, irreversible: true, note}`。対象が無い・削除済みならエラー。
+- `apply_delete_scheduled_transaction(confirmation_token)`:
+  1. トークンを取り出す。種類が `scheduled_delete` 以外なら、**トークンを消費せずに**断る（`apply_budget_changes` も同様に `scheduled_delete` を断る）。
+  2. 記録ファイルに追記できることを確かめる。
+  3. キャッシュを使わずに一覧を読み直し、プレビュー時の控え（全項目）と照合する。1項目でも違う・すでに消えているなら何も消さずに止める。
+  4. `DELETE /budgets/{budget_id}/scheduled_transactions/{id}`。
+  5. 消した全項目を変更記録に追記する（`kind: "scheduled_transaction_delete"`、`scheduled_transaction` に全項目と分割）。削除後に追記が失敗しても結果は返し、`log_error` に載せる。
+  6. キャッシュを使わずに読み直し、消えたことを `confirmed_gone` で返す（残っていれば `warning`）。
+- 書き込みの有効化は割り当て・目標と同じく Tool の入口と `client.py` の `_delete` の2箇所で確かめる。`_delete` も成否にかかわらずキャッシュを全部捨てる。
+- YNAB の API に予定取引の復元は無いため、元に戻せない。だから記録に手で作り直せるだけの項目を残す。
+
 ## 5. 集計ロジック（`aggregations.py`）
 
 ### 5.1 期間レンジの決定
@@ -255,6 +271,7 @@ preview_assignments / preview_targets ──▶ 確認トークン ──(ユー
 | 確認トークンにプレビュー内容のハッシュを使う（状態を持たない） | 期限・使い切りを表せない → プロセス内の保管庫 |
 | 書き込みの記録をリポジトリ内に置く | 家計の実データを誤ってコミットしうる → `~/.local/state/` |
 | 取引の作成・編集・削除 | 今回の目的（月の割り当てを一緒に埋める）に要らない → 対象外のまま |
+| 予定取引の削除を `apply_budget_changes` に混ぜる | 割り当てのトークンで削除できてしまう・逆も起きる → 別 Tool・別の種類のトークン |
 | CI・カバレッジ整備 | 個人用小規模ツールにオーバースペック → ロジックのみユニットテスト |
 | bilingual単一ファイル | 役割分担（ja=正 / en=LLM入力）を明確化 → 言語別ファイル |
 

@@ -2,7 +2,7 @@
 
 [YNAB](https://www.ynab.com/)（You Need A Budget）の家計データを読み取る個人用MCPサーバー。Claude Desktop / Claude CodeからDaily/Weekly/Monthlyの支出振り返り・計画支援に使う。
 
-書き込みは**予算の割り当て（Assigned）と目標（ターゲット）だけ**で、確認つきの2段階、かつ `YNAB_ALLOW_WRITE=1` を設定したときだけ動く（下の「書き込み」）。取引の作成・編集・削除はできない。詳細な要件・設計は `docs/requirements.ja.md` / `docs/design.ja.md` を参照（日本語版が正）。
+書き込みは**予算の割り当て（Assigned）・目標（ターゲット）と、予定取引の削除だけ**で、確認つきの2段階、かつ `YNAB_ALLOW_WRITE=1` を設定したときだけ動く（下の「書き込み」）。取引の作成・編集・削除（予定取引の削除を除く）はできない。詳細な要件・設計は `docs/requirements.ja.md` / `docs/design.ja.md` を参照（日本語版が正）。
 
 ## セットアップ
 
@@ -62,12 +62,15 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 - `list_accounts(budget_id?)` — 口座一覧と現在の残高
 - `list_transactions(budget_id?, since_date?, until_date?, category_id?, type?)` — 取引明細
 - `get_period_summary(period, budget_id?, date?)` — 期間別の支出実績+月次予算からの按分ペース(参考値)
+- `list_scheduled_transactions(budget_id?)` — 予定取引の一覧（id・次の日付・頻度・金額・支払先・カテゴリ・口座・メモ）
 
-### 書き込み（割り当て・目標）
+### 書き込み（割り当て・目標・予定取引の削除）
 
 - `preview_assignments(month, changes, budget_id?)` — 指定月の割り当て変更をプレビューする。今の額 → 新しい額、Ready to Assign の変化（見込み）を返し、確認トークンを発行する。**書き込まない**
 - `preview_targets(changes, budget_id?)` — カテゴリの目標変更をプレビューし、確認トークンを発行する。**書き込まない**
 - `apply_budget_changes(confirmation_token)` — トークンの変更を書き込み、読み直した値を返す
+- `preview_delete_scheduled_transaction(scheduled_transaction_id, budget_id?)` — 予定取引1件の削除をプレビューする。消す対象の全項目と確認トークンを返す。**消さない**
+- `apply_delete_scheduled_transaction(confirmation_token)` — プレビューした予定取引を削除し、読み直して消えたことを確かめる。**元に戻せない**。割り当て・目標用のトークンでは使えない（逆も同じ）
 
 `changes` の例（食費から娯楽へ5,000円移す）:
 
@@ -79,15 +82,15 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 
 ## 書き込み
 
-方針: 当初は Read-only だったが、**毎月の割り当てを家計アシスタントと相談しながら埋めたい**という理由ができたので、割り当てと目標に限って書き込みを入れた（理由とガードレールの詳細は `docs/requirements.ja.md` 4.4）。
+方針: 当初は Read-only だったが、**毎月の割り当てを家計アシスタントと相談しながら埋めたい**という理由ができたので、割り当てと目標に限って書き込みを入れた（理由とガードレールの詳細は `docs/requirements.ja.md` 4.4）。のちに、解約したサブスクの予定取引が残って取引が自動で入るのを防ぐため、**予定取引の削除だけ**を同じガードレールで許可した（2026-12-03、`docs/requirements.ja.md` 4.5）。
 
 ガードレール:
 
 1. **有効にしたときだけ動く**。`YNAB_ALLOW_WRITE=1` が無いと、プレビューを含む書き込みToolはエラーを返す
 2. **プレビュー → 適用の2段階**。適用には、プレビューで発行した確認トークン（1回限り・10分で失効）が要る
-3. **古いプレビューで上書きしない**。プレビュー後に対象カテゴリの額・目標、またはその月の Ready to Assign が変わっていたら、何も書かずに止める
+3. **古いプレビューで上書きしない**。プレビュー後に対象カテゴリの額・目標、またはその月の Ready to Assign が変わっていたら、何も書かずに止める（予定取引の削除は、対象の全項目が1つでも変わっていたら消さずに止める）
 4. **適用後に読み直して**、反映された値を返す
-5. **記録を残す**。適用した変更を `~/.local/state/ynab-mcp/changes.jsonl`（`YNAB_MCP_WRITE_LOG` で変更可）に1行ずつ追記する。リポジトリの外なので、家計の実データがコミットされることはない
+5. **記録を残す**。適用した変更（予定取引の削除は、消す前の全項目）を `~/.local/state/ynab-mcp/changes.jsonl`（`YNAB_MCP_WRITE_LOG` で変更可）に1行ずつ追記する。リポジトリの外なので、家計の実データがコミットされることはない
 
 有効にする手順:
 
