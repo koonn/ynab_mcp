@@ -281,7 +281,9 @@ def find_drift(expected: dict, actual: dict) -> list[dict]:
 
 @dataclass
 class PendingPlan:
-    kind: Literal["assignments", "targets", "scheduled_delete"]
+    kind: Literal[
+        "assignments", "targets", "scheduled_delete", "transaction_create", "scheduled_create"
+    ]
     budget_id: str
     month: str | None
     plan: dict
