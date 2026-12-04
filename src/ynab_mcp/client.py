@@ -9,7 +9,7 @@ YNAB_BASE_URL = "https://api.ynab.com/v1"
 
 
 WRITE_DISABLED_MESSAGE = (
-    "書き込みは無効です。予算の割り当て・目標の変更や予定取引の削除をするには、"
+    "書き込みは無効です。予算の割り当て・目標の変更、予定取引の削除、取引・予定取引の作成をするには、"
     "環境変数 YNAB_ALLOW_WRITE=1 を設定してMCPサーバーを再起動してください。"
 )
 
@@ -56,6 +56,18 @@ class YnabClient:
             raise YnabApiError(WRITE_DISABLED_MESSAGE)
         try:
             return await self._send("PATCH", path, json=body)
+        finally:
+            self._cache.clear()
+
+    async def _post(self, path: str, body: dict) -> dict:
+        """POSTする。書き込みが有効なときだけ通す。成否にかかわらずキャッシュを捨てる。
+
+        再送はしない(送ったか不明な失敗を自動で繰り返すと二重入力になる)。
+        """
+        if not self._settings.allow_write:
+            raise YnabApiError(WRITE_DISABLED_MESSAGE)
+        try:
+            return await self._send("POST", path, json=body)
         finally:
             self._cache.clear()
 
@@ -121,8 +133,8 @@ class YnabClient:
         path = f"/budgets/{budget_id}/categories/{category_id}"
         return (await self._patch(path, {"category": fields}))["category"]
 
-    async def list_accounts(self, budget_id: str) -> list[dict]:
-        return (await self._get(f"/budgets/{budget_id}/accounts"))["accounts"]
+    async def list_accounts(self, budget_id: str, fresh: bool = False) -> list[dict]:
+        return (await self._get(f"/budgets/{budget_id}/accounts", fresh=fresh))["accounts"]
 
     async def list_transactions(
         self, budget_id: str, since_date: str | None = None, transaction_type: str | None = None
@@ -147,3 +159,24 @@ class YnabClient:
         """予定取引を1件削除する(元に戻せない)。"""
         path = f"/budgets/{budget_id}/scheduled_transactions/{scheduled_transaction_id}"
         return (await self._delete(path))["scheduled_transaction"]
+
+    async def create_transaction(self, budget_id: str, transaction: dict) -> dict:
+        """取引を1件作る。応答の data(transaction_ids / transaction など)をそのまま返す。"""
+        return await self._post(f"/budgets/{budget_id}/transactions", {"transaction": transaction})
+
+    async def get_transaction(self, budget_id: str, transaction_id: str) -> dict:
+        """取引を1件、キャッシュを使わずに読む(作成の確認用)。"""
+        path = f"/budgets/{budget_id}/transactions/{transaction_id}"
+        return (await self._get(path, fresh=True))["transaction"]
+
+    async def create_scheduled_transaction(self, budget_id: str, scheduled: dict) -> dict:
+        """予定取引を1件作る。応答の data(scheduled_transaction)をそのまま返す。"""
+        path = f"/budgets/{budget_id}/scheduled_transactions"
+        return await self._post(path, {"scheduled_transaction": scheduled})
+
+    async def get_scheduled_transaction(
+        self, budget_id: str, scheduled_transaction_id: str
+    ) -> dict:
+        """予定取引を1件、キャッシュを使わずに読む(作成の確認用)。"""
+        path = f"/budgets/{budget_id}/scheduled_transactions/{scheduled_transaction_id}"
+        return (await self._get(path, fresh=True))["scheduled_transaction"]

@@ -48,12 +48,15 @@ ynab_mcp/
 │   ├── tools.py           # 読み取りToolの実装（client + aggregations を束ねる）
 │   ├── writes.py          # 書き込みの計画・照合・確認トークン・記録（HTTPなしの部品）
 │   ├── write_tools.py     # 書き込みTool（preview_* / apply_budget_changes / 予定取引の削除）
+│   ├── create_plans.py    # 取引・予定取引の作成の純粋な部品（口座・カテゴリの解決、検証、読み直しの照合）
+│   ├── create_tools.py    # 取引・予定取引の作成Tool（preview_create_* / apply_create_*）
 │   └── prompts.py         # daily/weekly/monthly の定型Prompt定義
 └── tests/
     ├── test_aggregations.py   # 集計・ペース計算のユニットテスト（モックデータ）
     ├── test_tools.py          # Tool出力の組み立てのテスト（偽のクライアント）
     ├── test_writes.py         # 書き込みの計画・照合・トークンの純粋なテスト
-    └── test_write_tools.py    # 書き込みToolのテスト（httpx.MockTransport で YNAB を偽装）
+    ├── test_write_tools.py    # 書き込みToolのテスト（httpx.MockTransport で YNAB を偽装）
+    └── test_create_tools.py   # 作成Toolのテスト（同上。読み直しの食い違い・未確認の戻り値と記録も確かめる）
 ```
 
 - **`aggregations.py` を純粋関数に切り出す**のが設計上の要点。テストは API通信やキャッシュから独立させる。

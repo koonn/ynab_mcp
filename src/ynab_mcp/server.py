@@ -26,7 +26,7 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
 
 mcp = FastMCP("ynab-mcp", lifespan=lifespan)
 
-from . import prompts, tools, write_tools  # noqa: E402,F401
+from . import create_tools, prompts, tools, write_tools  # noqa: E402,F401
 
 
 def main() -> None:
