@@ -9,13 +9,18 @@ YNAB_BASE_URL = "https://api.ynab.com/v1"
 
 
 WRITE_DISABLED_MESSAGE = (
-    "書き込みは無効です。予算の割り当て・目標の変更、予定取引の削除、取引・予定取引の作成をするには、"
+    "書き込みは無効です。予算の割り当て・目標の変更、取引・予定取引の作成・修正・削除、"
+    "支払先の名前変更をするには、"
     "環境変数 YNAB_ALLOW_WRITE=1 を設定してMCPサーバーを再起動してください。"
 )
 
 
 class YnabApiError(Exception):
     """人間向けメッセージに変換済みのYNAB APIエラー。"""
+
+
+class YnabNotFoundError(YnabApiError):
+    """404(対象が存在しない。削除後の読み直しで「消えた」の判定にも使う)。"""
 
 
 class YnabClient:
@@ -56,6 +61,15 @@ class YnabClient:
             raise YnabApiError(WRITE_DISABLED_MESSAGE)
         try:
             return await self._send("PATCH", path, json=body)
+        finally:
+            self._cache.clear()
+
+    async def _put(self, path: str, body: dict) -> dict:
+        """PUTする。書き込みが有効なときだけ通す。成否にかかわらずキャッシュを捨てる。再送はしない。"""
+        if not self._settings.allow_write:
+            raise YnabApiError(WRITE_DISABLED_MESSAGE)
+        try:
+            return await self._send("PUT", path, json=body)
         finally:
             self._cache.clear()
 
@@ -108,7 +122,7 @@ class YnabClient:
                 detail = e.response.text[:200]
             return YnabApiError(f"YNAB APIが変更を受け付けませんでした: {detail}")
         if status == 404:
-            return YnabApiError("指定した budget_id / リソースが見つかりません。")
+            return YnabNotFoundError("指定した budget_id / リソースが見つかりません。")
         return YnabApiError(f"YNAB APIエラー (status={status}): {e.response.text[:200]}")
 
     async def list_budgets(self) -> list[dict]:
@@ -180,3 +194,50 @@ class YnabClient:
         """予定取引を1件、キャッシュを使わずに読む(作成の確認用)。"""
         path = f"/budgets/{budget_id}/scheduled_transactions/{scheduled_transaction_id}"
         return (await self._get(path, fresh=True))["scheduled_transaction"]
+
+    async def update_transaction(
+        self, budget_id: str, transaction_id: str, transaction: dict
+    ) -> dict:
+        """取引を1件更新する(PUT)。transaction は送る項目をすべて含めること(部分更新ではない)。"""
+        path = f"/budgets/{budget_id}/transactions/{transaction_id}"
+        return (await self._put(path, {"transaction": transaction}))["transaction"]
+
+    async def delete_transaction(self, budget_id: str, transaction_id: str) -> dict:
+        """取引を1件削除する(元に戻せない)。"""
+        path = f"/budgets/{budget_id}/transactions/{transaction_id}"
+        return (await self._delete(path))["transaction"]
+
+    async def find_transaction(self, budget_id: str, transaction_id: str) -> dict | None:
+        """取引を1件、キャッシュを使わずに読む。無ければ(404)None。"""
+        try:
+            return await self.get_transaction(budget_id, transaction_id)
+        except YnabNotFoundError:
+            return None
+
+    async def update_scheduled_transaction(
+        self, budget_id: str, scheduled_transaction_id: str, scheduled: dict
+    ) -> dict:
+        """予定取引を1件更新する(PUT)。scheduled は送る項目をすべて含めること。"""
+        path = f"/budgets/{budget_id}/scheduled_transactions/{scheduled_transaction_id}"
+        return (await self._put(path, {"scheduled_transaction": scheduled}))[
+            "scheduled_transaction"
+        ]
+
+    async def find_scheduled_transaction(
+        self, budget_id: str, scheduled_transaction_id: str
+    ) -> dict | None:
+        """予定取引を1件、キャッシュを使わずに読む。無ければ(404)None。"""
+        try:
+            return await self.get_scheduled_transaction(budget_id, scheduled_transaction_id)
+        except YnabNotFoundError:
+            return None
+
+    async def list_payees(self, budget_id: str, fresh: bool = False) -> list[dict]:
+        """支払先の一覧。削除済みは除く。"""
+        data = await self._get(f"/budgets/{budget_id}/payees", fresh=fresh)
+        return [p for p in data["payees"] if not p.get("deleted")]
+
+    async def update_payee(self, budget_id: str, payee_id: str, fields: dict) -> dict:
+        """支払先を更新する(PATCH)。fields はそのまま payee に入れる。"""
+        path = f"/budgets/{budget_id}/payees/{payee_id}"
+        return (await self._patch(path, {"payee": fields}))["payee"]

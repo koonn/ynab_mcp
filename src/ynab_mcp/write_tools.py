@@ -27,6 +27,12 @@ APPLY_NOTE = (
     "apply_budget_changes に confirmation_token を渡すこと。同意が無ければ適用しない。"
 )
 
+RETRY_NOTE = (
+    "自動で再送しない。二重入力・二重適用を避けるため、YNAB(list_transactions / "
+    "list_scheduled_transactions / list_payees)で実際の状態を確かめてから、"
+    "必要ならプレビューからやり直すこと。"
+)
+
 
 class AssignmentChange(TypedDict):
     """割り当ての変更1件。
@@ -408,3 +414,12 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
             "削除を送ったが、読み直すと予定取引がまだ残っている。YNABで確認すること。"
         )
     return result
+
+
+def _try_log(path, record: dict) -> str | None:
+    """書き込み後の変更記録。書けなくても例外にせず、理由を返す(書き込みは済んでいるため)。"""
+    try:
+        writes.append_log(path, record)
+    except OSError as e:
+        return f"書き込み後に変更記録へ書けませんでした: {e}"
+    return None

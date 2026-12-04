@@ -2,7 +2,7 @@
 
 [YNAB](https://www.ynab.com/)（You Need A Budget）の家計データを読み取る個人用MCPサーバー。Claude Desktop / Claude CodeからDaily/Weekly/Monthlyの支出振り返り・計画支援に使う。
 
-書き込みは**予算の割り当て（Assigned）・目標（ターゲット）と、予定取引の削除だけ**で、確認つきの2段階、かつ `YNAB_ALLOW_WRITE=1` を設定したときだけ動く（下の「書き込み」）。取引の作成・編集・削除（予定取引の削除を除く）はできない。詳細な要件・設計は `docs/requirements.ja.md` / `docs/design.ja.md` を参照（日本語版が正）。
+書き込みは**予算の割り当て（Assigned）・目標（ターゲット）、予定取引の削除、取引・予定取引の作成、取引・予定取引の修正、取引の削除、支払先の名前変更だけ**で、確認つきの2段階、かつ `YNAB_ALLOW_WRITE=1` を設定したときだけ動く（下の「書き込み」）。カテゴリ・口座の変更、振替・分割の作成や修正はできない。詳細な要件・設計は `docs/requirements.ja.md` / `docs/design.ja.md` を参照。
 
 ## セットアップ
 
@@ -60,11 +60,12 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 - `list_budgets` — Budget一覧
 - `get_categories(budget_id?, month?)` — カテゴリのbudgeted/activity/balance(省略時は当月。`month`指定時はその月とReady to Assign)
 - `list_accounts(budget_id?)` — 口座一覧と現在の残高
+- `list_payees(budget_id?, name?)` — 支払先の一覧（削除済みを除く。`name` で部分一致の絞り込み。振替の支払先は `is_transfer`）
 - `list_transactions(budget_id?, since_date?, until_date?, category_id?, type?)` — 取引明細
 - `get_period_summary(period, budget_id?, date?)` — 期間別の支出実績+月次予算からの按分ペース(参考値)
 - `list_scheduled_transactions(budget_id?)` — 予定取引の一覧（id・次の日付・頻度・金額・支払先・カテゴリ・口座・メモ）
 
-### 書き込み（割り当て・目標・予定取引の削除・取引と予定取引の作成）
+### 書き込み（割り当て・目標・予定取引の削除・取引と予定取引の作成・修正・削除・支払先の改名）
 
 - `preview_assignments(month, changes, budget_id?)` — 指定月の割り当て変更をプレビューする。今の額 → 新しい額、Ready to Assign の変化（見込み）を返し、確認トークンを発行する。**書き込まない**
 - `preview_targets(changes, budget_id?)` — カテゴリの目標変更をプレビューし、確認トークンを発行する。**書き込まない**
@@ -75,6 +76,11 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 - `apply_create_transaction(confirmation_token)` — 取引を作成し、読み直して頼んだとおりか照合する
 - `preview_create_scheduled_transaction(account, date, frequency, direction, amount, payee_name, category?, memo?, flag_color?, budget_id?)` — 予定取引（今日より後〜5年先。1回きり・繰り返し）の作成をプレビューする。**書き込まない**
 - `apply_create_scheduled_transaction(confirmation_token)` — 予定取引を作成し、読み直して照合する
+- `preview_update_transaction(transaction_id, date?, direction?, amount?, account?, category?, payee?, memo?, flag_color?, clear_flag?, cleared?, approved?, budget_id?)` — 1件の取引の修正。項目ごとに「変える前→変えた後」を返す。指定しない項目は変えない
+- `apply_update_transaction(confirmation_token)` — 修正を書き、読み直して照合する
+- `preview_update_scheduled_transaction(scheduled_transaction_id, date?, frequency?, direction?, amount?, account?, category?, payee?, memo?, flag_color?, clear_flag?, budget_id?)` / `apply_update_scheduled_transaction(confirmation_token)` — 予定取引の修正（同上）
+- `preview_delete_transaction(transaction_id, budget_id?)` / `apply_delete_transaction(confirmation_token)` — 取引1件の削除。プレビューで全項目を見せ、適用後に読み直して消えたことを確かめる。**元に戻せない**
+- `preview_rename_payee(payee, new_name, budget_id?)` / `apply_rename_payee(confirmation_token)` — 支払先の名前変更
 
 `changes` の例（食費から娯楽へ5,000円移す）:
 
@@ -91,7 +97,16 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 - **日付**: 取引は今日以前。未来の日付はエラーで「予定取引を使って」と返す。予定取引は今日より後〜5年先で、`frequency` は `never`（1回きり）/`daily`/`weekly`/`everyOtherWeek`/`twiceAMonth`/`every4Weeks`/`monthly`/`everyOtherMonth`/`every3Months`/`every4Months`/`twiceAYear`/`yearly`/`everyOtherYear`
 - **既定値**: 取引は `cleared=uncleared`、`approved=true`。`import_id` は付けない
 - **作成後の確認**: 作成後にキャッシュを使わず読み直して照合し、`confirmed`（true/false）・`status`（`confirmed`/`mismatch`/`unconfirmed`）・`discrepancies`（食い違い）・`created_id` を返す。`confirmed: false` のときは**未確認**。送信に失敗したときも含め、**自動では再送しない**（二重入力の防止）ので、`list_transactions` / `list_scheduled_transactions` で実際の状態を確かめてからやり直す。変更記録にも照合結果（`status`）が残る
-- **対象外**: 振替（`transfer_account`）と分割（`subtransactions`）はプレビューでエラーになる。作成済みの取引・予定取引の編集も未対応
+- **対象外**: 振替（`transfer_account`）と分割（`subtransactions`）はプレビューでエラーになる。作成済みの取引・予定取引の修正は別の Tool（下の「修正・削除・改名の使い方」）
+
+### 修正・削除・改名の使い方
+
+- **指定した項目だけ変える**: 指定しない項目は今のまま（送信は今の値で埋めた全項目なので、他の項目は壊れない）。指定した値が今と同じ項目は変更に数えず、全部同じならエラー。金額を変えるときは `amount`（円・常に正）と `direction` を両方指定する。`memo` は空文字でメモを消し、旗は `flag_color` で付け替え・`clear_flag=true` で外す
+- **口座・カテゴリ・支払先**: ID でも名前でも指定できる。名前が複数に当たるときはエラーで候補を返して止まる。支払先が既存に無い名前なら新しい支払先として作られる（プレビューの `warnings` に出る）
+- **日付**: 取引は今日以前（未来はエラー）。予定取引は今日より後〜5年先。次の日付が今日以前の予定取引は、`date` を指定しないと更新できない
+- **対象外**: 振替・分割の取引・予定取引の修正はプレビューでエラー（取引の削除は警告つきで可）。照合済み（reconciled）の取引の `cleared` は変えられない
+- **適用の確認**: 直前にキャッシュを使わず読み直し、対象・変更後に使う口座/カテゴリ/支払先がプレビュー時から変わっていたら何も書かずに止める。書いた後に読み直して頼んだとおりか（変えない項目も含めて）照合し、`confirmed` / `status` / `discrepancies` を返す。確認できなければ未確認と分かる状態で返し、自動で再送しない
+- **支払先の改名**: 振替の支払先（`Transfer : ...`）は不可。新しい名前が別の支払先と同じ（大文字小文字は区別されない）・YNAB 予約の名前で始まる場合はエラー
 
 ## 書き込み
 
@@ -101,9 +116,9 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 
 1. **有効にしたときだけ動く**。`YNAB_ALLOW_WRITE=1` が無いと、プレビューを含む書き込みToolはエラーを返す
 2. **プレビュー → 適用の2段階**。適用には、プレビューで発行した確認トークン（1回限り・10分で失効）が要る
-3. **古いプレビューで上書きしない**。プレビュー後に対象カテゴリの額・目標、またはその月の Ready to Assign が変わっていたら、何も書かずに止める（予定取引の削除は、対象の全項目が1つでも変わっていたら消さずに止める）
+3. **古いプレビューで上書きしない**。（取引・予定取引の修正・取引の削除・支払先の改名は、対象の全項目が1つでも変わっていたら何も書かずに止める）プレビュー後に対象カテゴリの額・目標、またはその月の Ready to Assign が変わっていたら、何も書かずに止める（予定取引の削除は、対象の全項目が1つでも変わっていたら消さずに止める）
 4. **適用後に読み直して**、反映された値を返す（作成は頼んだ内容との照合結果も返し、確認できなければ未確認と分かる状態で返す）
-5. **記録を残す**。適用した変更（予定取引の削除は消す前の全項目、作成は頼んだ内容と読み直した実体・照合結果）を `~/.local/state/ynab-mcp/changes.jsonl`（`YNAB_MCP_WRITE_LOG` で変更可）に1行ずつ追記する。リポジトリの外なので、家計の実データがコミットされることはない
+5. **記録を残す**。適用した変更（予定取引の削除は消す前の全項目、作成・修正・取引の削除・改名は頼んだ内容と読み直した実体・照合結果。送信に失敗した場合も `send_failed` として残る）を `~/.local/state/ynab-mcp/changes.jsonl`（`YNAB_MCP_WRITE_LOG` で変更可）に1行ずつ追記する。リポジトリの外なので、家計の実データがコミットされることはない
 
 有効にする手順:
 
