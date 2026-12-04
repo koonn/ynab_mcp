@@ -50,13 +50,16 @@ ynab_mcp/
 │   ├── write_tools.py     # 書き込みTool（preview_* / apply_budget_changes / 予定取引の削除）
 │   ├── create_plans.py    # 取引・予定取引の作成の純粋な部品（口座・カテゴリの解決、検証、読み直しの照合）
 │   ├── create_tools.py    # 取引・予定取引の作成Tool（preview_create_* / apply_create_*）
+│   ├── edit_plans.py      # 取引・予定取引の修正・取引の削除・支払先の改名の純粋な部品（前→後の差分、送信本体、控え、照合）
+│   ├── edit_tools.py      # 修正・削除・改名Tool（preview_update_* / preview_delete_transaction / preview_rename_payee と各 apply_*）
 │   └── prompts.py         # daily/weekly/monthly の定型Prompt定義
 └── tests/
     ├── test_aggregations.py   # 集計・ペース計算のユニットテスト（モックデータ）
     ├── test_tools.py          # Tool出力の組み立てのテスト（偽のクライアント）
     ├── test_writes.py         # 書き込みの計画・照合・トークンの純粋なテスト
     ├── test_write_tools.py    # 書き込みToolのテスト（httpx.MockTransport で YNAB を偽装）
-    └── test_create_tools.py   # 作成Toolのテスト（同上。読み直しの食い違い・未確認の戻り値と記録も確かめる）
+    ├── test_create_tools.py   # 作成Toolのテスト（同上。読み直しの食い違い・未確認の戻り値と記録も確かめる）
+    └── test_edit_tools.py     # 修正・削除・改名Toolのテスト（同上。前→後・変えない項目・消えなかった場合も確かめる）
 ```
 
 - **`aggregations.py` を純粋関数に切り出す**のが設計上の要点。テストは API通信やキャッシュから独立させる。
@@ -179,6 +182,19 @@ preview_assignments / preview_targets ──▶ 確認トークン ──(ユー
 - 書き込みの有効化は割り当て・目標と同じく Tool の入口と `client.py` の `_delete` の2箇所で確かめる。`_delete` も成否にかかわらずキャッシュを全部捨てる。
 - YNAB の API に予定取引の復元は無いため、元に戻せない。だから記録に手で作り直せるだけの項目を残す。
 
+### 4.8 取引・予定取引の修正、取引の削除、支払先の改名 Tool
+
+要件は `requirements.ja.md` の 4.7（2026-12-04 のオーナー決定）。確認トークンの保管庫（`PendingStore`）は共通で、種類は `transaction_update` / `scheduled_update` / `transaction_delete` / `payee_rename`。
+
+- **API**: `PUT /transactions/{id}`・`PUT /scheduled_transactions/{id}`（どちらも部分更新ではなく置き換え）、`DELETE /transactions/{id}`、`GET /payees`、`PATCH /payees/{id}`。`client.py` に `_put` と、404 を `YnabNotFoundError` にする変換、`find_transaction` / `find_scheduled_transaction`（キャッシュなし・404 なら `None`）を足した。
+- **読み取り**: `list_payees(budget_id?, name?)`。出力は `[{id, name, hidden, is_transfer}]`。`name` は NFKC・大文字小文字を無視した部分一致。
+- **preview**（`edit_plans.plan_*`）: 対象と、口座・カテゴリ・支払先の一覧をキャッシュなしで読み、指定した項目だけを解決して「前→後」（`changes`）を作る。送信本体は今の値で埋めた全項目（置き換えで他の項目が消えないように）。出力は `{confirmation_token, expires_in_seconds, kind, budget_id, target_id, changes, before, after, warnings, note}`。金額の `changes` は milliunits と通貨と direction の両方。
+- **控え（snapshot）**: 対象の全項目（`transaction_state` / `scheduled_state`、分割を含む）と、変更後に使う口座・カテゴリ・支払先の名前（口座は閉鎖の有無も）。支払先の改名は、対象の状態と「新しい名前を使っている別の支払先の id」。
+- **apply**: ①トークンを種類つきで取り出す（違う種類は消費せず断る）②記録先へ追記できることを確かめる ③キャッシュなしで読み直して控えと照合（1項目でも違えば何も書かず中止）④PUT/DELETE/PATCH を1回だけ送る（失敗は `send_failed` として記録し、確認できていないことを伝えて投げ直す）⑤キャッシュなしで読み直し、期待値（変えない項目は前の値）と照合 ⑥結果を変更記録に追記し、`confirmed` / `status` / `discrepancies` を返す。読み直せなければ `unconfirmed`。取引の削除は、読み直しが 404 または `deleted: true` なら `confirmed`、まだ有効なら `mismatch`。
+- **予定取引の date**: API 仕様は `date` が `date_first` と `date_next` のどちらに反映されるかを書いていないため、変更した日付の照合はどちらかに一致すれば合格とする（実機未確認）。`date` を指定しないときは今の `date_next` を送る。次の日付が今日以前なら、YNAB が受け付けないので `date` の指定を求めてエラーにする。
+- **振替・分割**: 修正は対象外。取引の削除は警告（振替は相手側も消える）つきで可。
+- **書き込みの有効化**は Tool の入口と `client.py` の `_put` / `_delete` / `_patch` の2箇所。どれも成否にかかわらずキャッシュを全部捨てる。
+
 ## 5. 集計ロジック（`aggregations.py`）
 
 ### 5.1 期間レンジの決定
@@ -254,6 +270,7 @@ preview_assignments / preview_targets ──▶ 確認トークン ──(ユー
 - `tests/test_tools.py` で、Tool の出力の組み立て（絞り込み・グループ構造・後方互換）を **偽のクライアント**で検証する。
 - `tests/test_writes.py` で、書き込みの計画づくり（金額の指定・重複・存在しないカテゴリ・目標の組み合わせ）、照合、確認トークンの失効と使い切りを検証する。
 - `tests/test_write_tools.py` で、`httpx.MockTransport` に偽の YNAB を立て、`YnabClient` ごと通して検証する: プレビューは書かない／適用して読み直す／記録が残る／値や Ready to Assign が変わっていたら書かない／トークンの再利用不可／途中失敗の報告／書き込み無効時はプレビュー・適用・クライアント直呼びのどれもエラー。
+- `tests/test_edit_tools.py` で、同じく `httpx.MockTransport` の偽 YNAB に対し、プレビューが書かない／前→後の差分／指定しない項目が保たれる／振替・分割・未来日付・名前の曖昧さ・予約名の拒否／トークンの1回限り・期限・種類の取り違え（消費しない）／読み直しの食い違い・読めない・消えなかった場合の戻り値と変更記録／送信失敗は再送しない、を検証する。
 - 実際の YNAB への書き込みは自動テストでは行わない。MCP登録は手動確認。
 
 ## 付録: 捨てた選択肢と理由
@@ -273,7 +290,8 @@ preview_assignments / preview_targets ──▶ 確認トークン ──(ユー
 | 書き込みを1段で行う（確認なし） | LLM が相談の途中で書いてしまう・古い値に上書きする → プレビューと適用の2段階 |
 | 確認トークンにプレビュー内容のハッシュを使う（状態を持たない） | 期限・使い切りを表せない → プロセス内の保管庫 |
 | 書き込みの記録をリポジトリ内に置く | 家計の実データを誤ってコミットしうる → `~/.local/state/` |
-| 取引の作成・編集・削除 | 今回の目的（月の割り当てを一緒に埋める）に要らない → 対象外のまま |
+| 取引の作成・編集・削除（当初） | 当初の目的（月の割り当てを一緒に埋める）に要らない → 対象外。**のちに作成（要件 4.6）と、修正・削除・支払先の改名（要件 4.7）を導入** |
+| 修正を差分だけ送る（部分更新） | YNAB の PUT は置き換えで、送らない項目が消えうる → 今の値で埋めた全項目を送り、変えない項目は読み直しで保たれていることまで照合 |
 | 予定取引の削除を `apply_budget_changes` に混ぜる | 割り当てのトークンで削除できてしまう・逆も起きる → 別 Tool・別の種類のトークン |
 | CI・カバレッジ整備 | 個人用小規模ツールにオーバースペック → ロジックのみユニットテスト |
 | bilingual単一ファイル | 役割分担（ja=正 / en=LLM入力）を明確化 → 言語別ファイル |

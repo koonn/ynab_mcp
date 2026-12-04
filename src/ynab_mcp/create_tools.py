@@ -19,7 +19,7 @@ from .client import YnabApiError, YnabClient
 from .config import load_settings
 from .server import mcp
 from .tools import _amounts, _client, _resolve_budget_id
-from .write_tools import _drift_error, _pending, _require_write
+from .write_tools import RETRY_NOTE, _drift_error, _pending, _require_write, _try_log
 
 Direction = Literal["expense", "income"]
 FlagColor = Literal["red", "orange", "yellow", "green", "blue", "purple"]
@@ -28,11 +28,6 @@ PREVIEW_NOTE = (
     "まだ何も作成していない。この内容(特に金額の符号=支出か収入か)をユーザーに見せ、"
     "明示的な同意を得てから {tool} に confirmation_token を渡すこと。同意が無ければ適用しない。"
 )
-RETRY_NOTE = (
-    "自動で再送しない。二重入力を避けるため、YNAB(list_transactions / "
-    "list_scheduled_transactions)で実際の状態を確かめてから、必要ならプレビューからやり直すこと。"
-)
-
 VIEW_KEYS = (
     "account_id",
     "account_name",
@@ -253,14 +248,6 @@ async def _apply(ctx: Context, token: str, kind: str, scheduled: bool) -> dict:
     if log_error:
         result["log_error"] = log_error
     return result
-
-
-def _try_log(path, record: dict) -> str | None:
-    try:
-        writes.append_log(path, record)
-    except OSError as e:
-        return f"作成後に変更記録へ書けませんでした: {e}"
-    return None
 
 
 @mcp.tool()

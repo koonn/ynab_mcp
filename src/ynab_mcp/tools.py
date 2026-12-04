@@ -1,3 +1,4 @@
+import unicodedata
 from datetime import date as date_
 from typing import Literal
 
@@ -148,6 +149,34 @@ async def list_accounts(ctx: Context, budget_id: str | None = None) -> list[dict
         }
         for a in accounts
         if not a.get("deleted")
+    ]
+
+
+@mcp.tool()
+async def list_payees(
+    ctx: Context, budget_id: str | None = None, name: str | None = None
+) -> list[dict]:
+    """支払先(payee)の一覧を返す(削除済みは除く)。name を渡すと名前の部分一致で絞る。
+
+    id・名前・hidden・is_transfer(振替の支払先なら true。名前を変えられない)を含む。
+    支払先の名前変更(preview_rename_payee)や取引の支払先の指定に使う id を調べるのに使う。
+    """
+    client = _client(ctx)
+    resolved_budget_id = await _resolve_budget_id(client, budget_id)
+    payees = await client.list_payees(resolved_budget_id)
+    if name:
+        needle = unicodedata.normalize("NFKC", name).strip().casefold()
+        payees = [
+            p for p in payees if needle in unicodedata.normalize("NFKC", p["name"]).casefold()
+        ]
+    return [
+        {
+            "id": p["id"],
+            "name": p["name"],
+            "hidden": bool(p.get("hidden")),
+            "is_transfer": bool(p.get("transfer_account_id")),
+        }
+        for p in payees
     ]
 
 
