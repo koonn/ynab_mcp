@@ -31,7 +31,11 @@ async def _resolve_budget_id(client: YnabClient, budget_id: str | None) -> str:
 
 @mcp.tool()
 async def list_budgets(ctx: Context) -> list[dict]:
-    """YNABのBudget一覧を返す。"""
+    """YNABのBudget一覧(id・名前・最終更新日時・通貨の書式)を返す。
+
+    各Toolの budget_id は省略でき、そのときは環境変数 YNAB_DEFAULT_BUDGET_ID、
+    Budgetが1つだけならそれ、の順で決まる。決まらずにエラーになったら、ここで id を調べて渡す。
+    """
     budgets = await _client(ctx).list_budgets()
     return [
         {
@@ -189,7 +193,15 @@ async def list_transactions(
     category_id: str | None = None,
     type: Literal["uncategorized", "unapproved"] | None = None,
 ) -> list[dict]:
-    """取引明細を返す(深掘り用の生データ)。日付は YYYY-MM-DD 形式。"""
+    """取引明細を返す(深掘り用の生データ)。
+
+    since_date / until_date は YYYY-MM-DD で、両端を含む。since_date を省くと1年前以降だけになる
+    (YNAB API の既定)ので、見たい期間の始まりを渡す(until_date と category_id は取得後に
+    このサーバーで絞る)。type は uncategorized(カテゴリ未設定)か unapproved(未承認)。
+    金額は YNAB の生の符号(支出はマイナス、収入はプラス)で、get_period_summary の spent
+    (支出が正)とは向きが逆。振替も除かずに含む。
+    返す項目は id・日付・口座名・支払先名・カテゴリの id と名前・金額・メモ・approved。
+    """
     client = _client(ctx)
     resolved_budget_id = await _resolve_budget_id(client, budget_id)
     transactions = await client.list_transactions(
@@ -254,7 +266,11 @@ async def get_period_summary(
 ) -> dict:
     """期間(daily/weekly/monthly)の支出実績と、月次予算からの按分ペース指標を返す。
 
-    ペース指標はYNABに存在しない週次/日次予算の代わりの参考値。
+    date(YYYY-MM-DD、省略時は今日)を含む日・週・月が対象。週の始まりは環境変数
+    YNAB_MCP_WEEK_START(既定は月曜)。振替は除き、収入も差し引いた正味の額を、支出を正として
+    total_spent と by_category[].spent に返す(収入のほうが多いとマイナスになる)。
+    ペース指標はYNABに存在しない週次/日次予算の代わりの参考値。按分のもとは今月の割り当て
+    (非表示のカテゴリを除く)の合計で、過去の date を渡してもその月ではなく今月の予算で按分する。
     """
     client = _client(ctx)
     settings = load_settings()

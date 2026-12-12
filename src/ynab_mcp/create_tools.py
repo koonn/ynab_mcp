@@ -23,6 +23,21 @@ from .write_tools import RETRY_NOTE, _drift_error, _pending, _require_write, _tr
 
 Direction = Literal["expense", "income"]
 FlagColor = Literal["red", "orange", "yellow", "green", "blue", "purple"]
+Frequency = Literal[
+    "never",
+    "daily",
+    "weekly",
+    "everyOtherWeek",
+    "twiceAMonth",
+    "every4Weeks",
+    "monthly",
+    "everyOtherMonth",
+    "every3Months",
+    "every4Months",
+    "twiceAYear",
+    "yearly",
+    "everyOtherYear",
+]
 
 PREVIEW_NOTE = (
     "まだ何も作成していない。この内容(特に金額の符号=支出か収入か)をユーザーに見せ、"
@@ -125,7 +140,7 @@ async def preview_create_scheduled_transaction(
     ctx: Context,
     account: str,
     date: str,
-    frequency: str,
+    frequency: Frequency,
     direction: Direction,
     amount: float,
     payee_name: str,
@@ -138,10 +153,9 @@ async def preview_create_scheduled_transaction(
 ) -> dict:
     """[書き込み・1段目] 予定取引(将来の1回きり・繰り返し)の作成をプレビューし、トークンを発行する。
 
-    何も書き込まない。date は最初の日付(YYYY-MM-DD)で、今日より後〜5年先まで。frequency は
-    never(1回きり)/daily/weekly/everyOtherWeek/twiceAMonth/every4Weeks/monthly/everyOtherMonth/
-    every3Months/every4Months/twiceAYear/yearly/everyOtherYear。amount は円で常に正の額、
-    支出か収入かは direction で明示する。口座・カテゴリは ID でも名前でも指定できる。
+    何も書き込まない。date は最初の日付(YYYY-MM-DD)で、今日より後〜5年先まで。frequency の
+    never は1回きり。amount は円で常に正の額、支出か収入かは direction で明示する。
+    口座・カテゴリは ID でも名前でも指定できる。
     振替・分割は対象外。結果をユーザーに見せ、明示的な同意を得てから
     apply_create_scheduled_transaction を呼ぶこと。
     """
