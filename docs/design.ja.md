@@ -87,7 +87,7 @@ ynab_mcp/
 
 - 入力: `budget_id?: str`, `since_date?: str(YYYY-MM-DD)`, `until_date?: str`, `category_id?: str`, `type?: "uncategorized"|"unapproved"`
 - 出力: 取引明細の配列（日付・口座名 `account_name`・payee・カテゴリ・金額・メモ等）。深掘り用の生データ。
-- 注: YNAB API は `since_date` を持つが `until_date` は持たないため、上限日でのフィルタは **サーバー側で実施**する。
+- 注: YNAB API は `since_date` と `until_date` の両方を持つが、このサーバーは `until_date` を API に渡さず、上限日でのフィルタは **サーバー側で実施**する。
 
 ### 4.4 `get_period_summary`
 

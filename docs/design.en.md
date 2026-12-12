@@ -70,7 +70,7 @@ All tools return structured JSON. Amounts follow YNAB's convention of **milliuni
 ### 4.3 `list_transactions`
 - Input: `budget_id?: str`, `since_date?: str(YYYY-MM-DD)`, `until_date?: str`, `category_id?: str`, `type?: "uncategorized"|"unapproved"`
 - Output: array of transactions (date, payee, category, amount, memo, etc.). Raw data for drill-down.
-- Note: the YNAB API supports `since_date` but not `until_date`, so the upper-bound filter is **applied server-side**.
+- Note: the YNAB API supports both `since_date` and `until_date`, but this server does not send `until_date` to the API; the upper-bound filter is **applied server-side**.
 
 ### 4.4 `get_period_summary`
 - Input: `budget_id?: str`, `period: "daily"|"weekly"|"monthly"`, `date?: str(YYYY-MM-DD, default today)`
