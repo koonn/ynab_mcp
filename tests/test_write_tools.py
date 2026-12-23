@@ -41,6 +41,12 @@ class FakeYnab:
             "s2": self._scheduled("s2", "家賃", -80_000_000),
         }
         self.ignore_delete = False
+        # "timeout" / "unreadable" なら DELETE の応答が返らない・読めない(削除は ignore_delete 次第)
+        self.delete_failure: str | None = None
+        # 削除の後の1件取得の壊れ方。None なら今の状態を返す
+        self.reread_failure: str | int | None = None
+        self.gone_is_404 = False
+        self.single_reads = 0
         self.fail_patch_for: str | None = None
 
     @staticmethod
@@ -91,6 +97,23 @@ class FakeYnab:
             # 実 YNAB は削除済みも返しうる。deleted: true のものも混ぜて返す
             items = [dict(t) for t in self.scheduled.values()]
             return httpx.Response(200, json={"data": {"scheduled_transactions": items}})
+        prefix = "/budgets/b1/scheduled_transactions/"
+        if request.method == "GET" and path.startswith(prefix):
+            self.single_reads += 1
+            item = self.scheduled.get(path.removeprefix(prefix))
+            if self.reread_failure == "timeout":
+                raise httpx.ReadTimeout("timed out", request=request)
+            if self.reread_failure == "network":
+                raise httpx.ConnectError("unreachable", request=request)
+            if self.reread_failure == "unreadable":
+                return httpx.Response(200, text="<html>maintenance</html>")
+            if self.reread_failure == "empty":
+                return httpx.Response(200, json={"data": {"scheduled_transaction": {}}})
+            if isinstance(self.reread_failure, int):
+                return httpx.Response(self.reread_failure, json={"error": {"detail": "x"}})
+            if item is None or (item["deleted"] and self.gone_is_404):
+                return httpx.Response(404, json={"error": {"detail": "not found"}})
+            return httpx.Response(200, json={"data": {"scheduled_transaction": dict(item)}})
         if request.method == "DELETE":
             sid = path.rsplit("/", 1)[-1]
             if not path.startswith("/budgets/b1/scheduled_transactions/") or (
@@ -100,6 +123,10 @@ class FakeYnab:
             self.deletes.append(sid)
             if not self.ignore_delete:
                 self.scheduled[sid]["deleted"] = True
+            if self.delete_failure == "timeout":
+                raise httpx.ReadTimeout("timed out", request=request)
+            if self.delete_failure == "unreadable":
+                return httpx.Response(200, text="not json")
             return httpx.Response(
                 200, json={"data": {"scheduled_transaction": dict(self.scheduled[sid])}}
             )
@@ -347,6 +374,18 @@ def preview_delete(ctx, sid="s1"):
     )
 
 
+def apply_delete(ctx):
+    token = preview_delete(ctx)["confirmation_token"]
+    return run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))
+
+
+def assert_unconfirmed(result, reason):
+    assert result["applied"] is False and result["confirmed_gone"] is False
+    assert (result["status"], result["unconfirmed_reason"]) == ("unconfirmed", reason)
+    assert "再送しない" in result["warning"] and "YNAB の画面" in result["warning"]
+    assert "deleted" not in result and result["target"]["id"] == "s1"
+
+
 class TestListScheduledTransactions:
     def test_returns_fields_and_skips_deleted(self, ctx, ynab):
         ynab.scheduled["s2"]["deleted"] = True
@@ -401,10 +440,12 @@ class TestApplyDeleteScheduled:
         assert "warning" not in result
         assert "s2" in ynab.scheduled and not ynab.scheduled["s2"]["deleted"]
 
-        (record,) = read_log(env)
-        assert record["kind"] == "scheduled_transaction_delete"
+        record, outcome = read_log(env)
+        assert record["kind"] == outcome["kind"] == "scheduled_transaction_delete"
         assert record["budget_id"] == "b1"
         assert record["applied_at"]
+        assert (record["stage"], record["status"]) == ("before_send", "unconfirmed")
+        assert (outcome["stage"], outcome["status"]) == ("result", "confirmed")
         logged = record["scheduled_transaction"]
         assert logged["id"] == "s1"
         for key in (
@@ -478,12 +519,102 @@ class TestApplyDeleteScheduled:
             run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))
         assert ynab.deletes == []
 
-    def test_warns_when_still_present_after_delete(self, ctx, ynab):
+    def test_delete_reports_success_but_item_remains(self, ctx, ynab, env):
+        """応答は deleted: true なのに、読み直すと残っている。"""
         ynab.ignore_delete = True
-        token = preview_delete(ctx)["confirmation_token"]
-        result = run(apply_delete_scheduled_transaction(ctx, confirmation_token=token))
-        assert result["confirmed_gone"] is False
+        original = ynab.handler
+
+        def lying(request):
+            response = original(request)
+            if request.method != "DELETE":
+                return response
+            body = json.loads(response.content)
+            body["data"]["scheduled_transaction"]["deleted"] = True
+            return httpx.Response(200, json=body)
+
+        client = YnabClient(load_settings(), transport=httpx.MockTransport(lying))
+        ctx.request_context.lifespan_context.client = client
+        result = apply_delete(ctx)
+
+        assert_unconfirmed(result, "still_present")
+        assert result["response_deleted"] is True
         assert "残っている" in result["warning"]
+        assert ynab.deletes == ["s1"]
+        before, after = read_log(env)
+        assert before["stage"] == "before_send"
+        assert (after["status"], after["unconfirmed_reason"]) == ("unconfirmed", "still_present")
+        assert after["response_deleted"] is True
+
+    @pytest.mark.parametrize("failure", ["timeout", "network", "unreadable", "empty", 429, 503])
+    def test_reread_failure_is_unconfirmed(self, ctx, ynab, env, failure):
+        ynab.reread_failure = failure
+        result = apply_delete(ctx)
+
+        assert_unconfirmed(result, "reread_failed")
+        assert result["reread_error"]
+        assert ynab.deletes == ["s1"]
+        after = read_log(env)[-1]
+        assert (after["status"], after["unconfirmed_reason"]) == ("unconfirmed", "reread_failed")
+        assert after["reread_error"] == result["reread_error"]
+
+    @pytest.mark.parametrize("gone_is_404", [True, False])
+    def test_confirmed_by_404_or_deleted_flag(self, ctx, ynab, env, gone_is_404):
+        ynab.gone_is_404 = gone_is_404
+        result = apply_delete(ctx)
+
+        assert (result["applied"], result["status"]) == (True, "confirmed")
+        assert result["response_deleted"] is True
+        assert result["deleted"]["id"] == "s1"
+        assert "warning" not in result
+        assert ynab.single_reads == 1
+        after = read_log(env)[-1]
+        assert (after["status"], after["unconfirmed_reason"]) == ("confirmed", None)
+
+    @pytest.mark.parametrize("failure", ["timeout", "unreadable"])
+    @pytest.mark.parametrize("removed", [True, False])
+    def test_unknown_delete_outcome_is_recorded_and_not_resent(
+        self, ctx, ynab, env, failure, removed
+    ):
+        ynab.delete_failure = failure
+        ynab.ignore_delete = not removed
+        result = apply_delete(ctx)
+
+        assert ynab.deletes == ["s1"]
+        assert result["send_error"]
+        assert result["response_deleted"] is None
+        assert result["status"] == ("confirmed" if removed else "unconfirmed")
+        before, after = read_log(env)
+        assert before["stage"] == "before_send"
+        assert after["send_error"] == result["send_error"]
+
+    def test_crash_after_delete_leaves_an_unconfirmed_record(self, ctx, ynab, env):
+        """読み直しの前に落ちる(Exception ではない中断)。"""
+
+        class Crash(BaseException):
+            pass
+
+        client = ctx.request_context.lifespan_context.client
+
+        async def crash(*args):
+            raise Crash
+
+        client.find_scheduled_transaction = crash
+        with pytest.raises(Crash):
+            apply_delete(ctx)
+
+        assert ynab.deletes == ["s1"]
+        (record,) = read_log(env)
+        assert (record["stage"], record["status"]) == ("before_send", "unconfirmed")
+        assert record["scheduled_transaction"]["id"] == "s1"
+
+    def test_nothing_is_sent_when_the_record_cannot_be_written(self, ctx, ynab, monkeypatch):
+        def fail(*args):
+            raise OSError("disk full")
+
+        monkeypatch.setattr("ynab_mcp.writes.append_log", fail)
+        with pytest.raises(OSError):
+            apply_delete(ctx)
+        assert ynab.deletes == []
 
     def test_token_is_single_use(self, ctx, ynab):
         token = preview_delete(ctx)["confirmation_token"]

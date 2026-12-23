@@ -195,6 +195,12 @@ DELETE_NOTE = (
 )
 
 
+DELETE_UNCONFIRMED_NOTE = (
+    "失敗と決まったわけではない。削除を再送しない(このToolでも、プレビューからのやり直しでも)。"
+    "YNAB の画面か読み直し(list_scheduled_transactions)で状態を確かめ、ユーザーに伝えること。"
+)
+
+
 def _drift_error(drift: list[dict]) -> YnabApiError:
     return YnabApiError(
         "プレビューの後に YNAB 側の値が変わったため、何も書き込まずに中止しました。"
@@ -368,7 +374,12 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
     ユーザーがプレビュー内容に明示的に同意したときだけ呼ぶこと。削除は元に戻せない。
     トークンは1回限り・10分で失効。割り当て・目標用のトークン(apply_budget_changes 用)は使えない。
     直前にキャッシュを使わず読み直し、プレビュー時から1項目でも変わっていたら何も消さずに止める。
-    削除の後に読み直し、消えたことを確かめて返す。消した全項目は変更記録に残す。
+    削除は1回だけ送り、自動で再送しない。送った後に対象を1件読み直し、404 か deleted=true の
+    ときだけ applied=true・status="confirmed" を返す(削除の応答の deleted は response_deleted に
+    入れるだけで、消えた証拠にしない)。それ以外は applied=false・status="unconfirmed" で、
+    unconfirmed_reason は still_present(まだ残っている)か reread_failed(読み直せなかった)。
+    unconfirmed は「失敗したのでもう一度消す」ではない。再送せず、YNAB の画面か読み直しで確かめる。
+    消す前の全項目は送る直前に、結果は読み直しの後に、変更記録に残す。
     """
     _require_write()
     settings = load_settings()
@@ -383,36 +394,71 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
     if drift:
         raise _drift_error(drift)
 
-    await client.delete_scheduled_transaction(budget_id, item["id"])
+    log_base = {
+        "kind": "scheduled_transaction_delete",
+        "budget_id": budget_id,
+        "target_id": item["id"],
+    }
+    # 送る前に書く。この後にプロセスが落ちても、送ったかもしれないことと未確認が記録に残る。
+    # ここで書けなければ例外になり、DELETE は送らない。
+    writes.append_log(
+        settings.write_log_path,
+        {
+            **log_base,
+            "stage": "before_send",
+            "status": "unconfirmed",
+            "scheduled_transaction": item,
+        },
+    )
 
-    log_error = None
+    # DELETE は1回だけ送る。送った後はどんな失敗でも例外にせず「未確認」として返し、記録する。
+    response_deleted = send_error = reread_error = None
     try:
-        writes.append_log(
-            settings.write_log_path,
-            {
-                "kind": "scheduled_transaction_delete",
-                "budget_id": budget_id,
-                "scheduled_transaction": item,
-            },
-        )
-    except OSError as e:
-        log_error = f"削除後に変更記録へ書けませんでした: {e}"
+        response = await client.delete_scheduled_transaction(budget_id, item["id"])
+        response_deleted = response.get("deleted")
+    except Exception as e:
+        send_error = f"{type(e).__name__}: {e}"
 
-    reread = await client.list_scheduled_transactions(budget_id, fresh=True)
-    gone = writes.find_scheduled(reread, item["id"]) is None
+    # 応答の deleted は消えた証拠にしない。1件取得の読み直し(キャッシュなし)だけで判定する
+    reason = None
+    try:
+        actual = await client.find_scheduled_transaction(budget_id, item["id"])
+        if actual is not None and actual.get("deleted") is not True:
+            if actual.get("id") != item["id"] or actual.get("deleted") is not False:
+                raise ValueError("応答から削除されたかどうかを読み取れない")
+            reason = "still_present"
+    except Exception as e:
+        reason = "reread_failed"
+        reread_error = f"{type(e).__name__}: {e}"
+
+    gone = reason is None
+    outcome = {
+        "status": "confirmed" if gone else "unconfirmed",
+        "unconfirmed_reason": reason,
+        "response_deleted": response_deleted,
+        "send_error": send_error,
+        "reread_error": reread_error,
+    }
+    log_error = _try_log(settings.write_log_path, {**log_base, "stage": "result", **outcome})
+
     result = {
-        "applied": True,
+        "applied": gone,
+        "confirmed": gone,
+        "confirmed_gone": gone,
         "kind": "scheduled_delete",
         "budget_id": budget_id,
-        "deleted": _scheduled_view(item),
-        "confirmed_gone": gone,
+        **outcome,
+        "deleted" if gone else "target": _scheduled_view(item),
     }
+    if not gone:
+        found = (
+            "読み直すと予定取引がまだ残っている。"
+            if reason == "still_present"
+            else "読み直せず、消えたかどうか分からない。"
+        )
+        result["warning"] = f"削除は未確認。{found}{DELETE_UNCONFIRMED_NOTE}"
     if log_error:
         result["log_error"] = log_error
-    if not gone:
-        result["warning"] = (
-            "削除を送ったが、読み直すと予定取引がまだ残っている。YNABで確認すること。"
-        )
     return result
 
 

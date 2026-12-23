@@ -71,7 +71,7 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 - `preview_targets(changes, budget_id?)` — カテゴリの目標変更をプレビューし、確認トークンを発行する。**書き込まない**
 - `apply_budget_changes(confirmation_token)` — トークンの変更を書き込み、読み直した値を返す
 - `preview_delete_scheduled_transaction(scheduled_transaction_id, budget_id?)` — 予定取引1件の削除をプレビューする。消す対象の全項目と確認トークンを返す。**消さない**
-- `apply_delete_scheduled_transaction(confirmation_token)` — プレビューした予定取引を削除し、読み直して消えたことを確かめる。**元に戻せない**。割り当て・目標用のトークンでは使えない（逆も同じ）
+- `apply_delete_scheduled_transaction(confirmation_token)` — プレビューした予定取引を削除し、1件を読み直して消えた（404 か `deleted: true`）と確かめられたときだけ `applied: true` を返す。それ以外は `applied: false`・`status: unconfirmed`（`unconfirmed_reason` が `still_present` か `reread_failed`）で、**再送せず** YNAB の画面か読み直しで確かめる。**元に戻せない**。割り当て・目標用のトークンでは使えない（逆も同じ）
 - `preview_create_transaction(account, date, direction, amount, payee_name, category?, memo?, flag_color?, cleared?, approved?, budget_id?)` — 普通の取引（今日以前）の作成をプレビューする。解決済みの内容と確認トークンを返す。**書き込まない**
 - `apply_create_transaction(confirmation_token)` — 取引を作成し、読み直して頼んだとおりか照合する
 - `preview_create_scheduled_transaction(account, date, frequency, direction, amount, payee_name, category?, memo?, flag_color?, budget_id?)` — 予定取引（今日より後〜5年先。1回きり・繰り返し）の作成をプレビューする。**書き込まない**
@@ -118,7 +118,7 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 2. **プレビュー → 適用の2段階**。適用には、プレビューで発行した確認トークン（1回限り・10分で失効）が要る
 3. **古いプレビューで上書きしない**。（取引・予定取引の修正・取引の削除・支払先の改名は、対象の全項目が1つでも変わっていたら何も書かずに止める）プレビュー後に対象カテゴリの額・目標、またはその月の Ready to Assign が変わっていたら、何も書かずに止める（予定取引の削除は、対象の全項目が1つでも変わっていたら消さずに止める）
 4. **適用後に読み直して**、反映された値を返す（作成は頼んだ内容との照合結果も返し、確認できなければ未確認と分かる状態で返す）
-5. **記録を残す**。適用した変更（予定取引の削除は消す前の全項目、作成・修正・取引の削除・改名は頼んだ内容と読み直した実体・照合結果。送信に失敗した場合も `send_failed` として残る）を `~/.local/state/ynab-mcp/changes.jsonl`（`YNAB_MCP_WRITE_LOG` で変更可）に1行ずつ追記する。リポジトリの外なので、家計の実データがコミットされることはない
+5. **記録を残す**。適用した変更（予定取引の削除は消す前の全項目、作成・修正・取引の削除・改名は頼んだ内容と読み直した実体・照合結果。送信に失敗した場合も `send_failed` として残る。予定取引の削除は、送る直前の `stage: before_send` と読み直し後の `stage: result` の2行で、`status` と `unconfirmed_reason` で結果が分かる。`result` の行が無ければ未確認。送信の失敗は `send_error`）を `~/.local/state/ynab-mcp/changes.jsonl`（`YNAB_MCP_WRITE_LOG` で変更可）に1行ずつ追記する。リポジトリの外なので、家計の実データがコミットされることはない
 
 有効にする手順:
 

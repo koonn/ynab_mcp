@@ -176,9 +176,10 @@ preview_assignments / preview_targets ──▶ 確認トークン ──(ユー
   1. トークンを取り出す。種類が `scheduled_delete` 以外なら、**トークンを消費せずに**断る（`apply_budget_changes` も同様に `scheduled_delete` を断る）。
   2. 記録ファイルに追記できることを確かめる。
   3. キャッシュを使わずに一覧を読み直し、プレビュー時の控え（全項目）と照合する。1項目でも違う・すでに消えているなら何も消さずに止める。
-  4. `DELETE /budgets/{budget_id}/scheduled_transactions/{id}`。
-  5. 消した全項目を変更記録に追記する（`kind: "scheduled_transaction_delete"`、`scheduled_transaction` に全項目と分割）。削除後に追記が失敗しても結果は返し、`log_error` に載せる。
-  6. キャッシュを使わずに読み直し、消えたことを `confirmed_gone` で返す（残っていれば `warning`）。
+  4. 消す対象の全項目を `stage: "before_send"`・`status: "unconfirmed"` で変更記録に追記する（`kind: "scheduled_transaction_delete"`、`target_id`、`scheduled_transaction` に全項目と分割）。書けなければ送らない。
+  5. `DELETE /budgets/{budget_id}/scheduled_transactions/{id}`。送るのは1回だけ。応答の `deleted` は `response_deleted` に入れる（消えた証拠にしない）。送信の例外（時間切れなど結果不明を含む）は `send_error` に入れて 6 へ進む。
+  6. 1件取得（`GET .../scheduled_transactions/{id}`、キャッシュなし）で読み直す。404 か `deleted: true` だけが `status: "confirmed"`（`applied: true`、対象は `deleted`）。それ以外は `applied: false`・`status: "unconfirmed"`（対象は `target`、`warning` で再送しないことを伝える）で、`unconfirmed_reason` は `still_present` か `reread_failed`（通信エラー・時間切れ・429・5xx・読めない応答）。
+  7. 結果を `stage: "result"` の行（`status`、`unconfirmed_reason`、`response_deleted`、`send_error`、`reread_error`）として追記する。失敗しても結果は返し、`log_error` に載せる。以前の版の記録は `stage` も `status` も無い1行で、結果は分からない。
 - 書き込みの有効化は割り当て・目標と同じく Tool の入口と `client.py` の `_delete` の2箇所で確かめる。`_delete` も成否にかかわらずキャッシュを全部捨てる。
 - YNAB の API に予定取引の復元は無いため、元に戻せない。だから記録に手で作り直せるだけの項目を残す。
 
