@@ -101,8 +101,19 @@ class YnabClient:
         except httpx.HTTPStatusError as e:
             raise self._translate_error(e) from e
         except httpx.HTTPError as e:
-            raise YnabApiError(f"YNAB APIへの接続に失敗しました: {e}") from e
-        return resp.json()["data"]
+            detail = str(e)
+            # ヘッダーの不備などは、例外の文に Authorization の値(鍵)がそのまま入る。
+            if not (
+                isinstance(e, httpx.LocalProtocolError)
+                or "Bearer" in detail
+                or self._settings.api_token in detail
+            ):
+                raise YnabApiError(f"YNAB APIへの接続に失敗しました: {detail}") from e
+            error_name = type(e).__name__
+        else:
+            return resp.json()["data"]
+        # except の外で投げ、元の例外を __cause__ / __context__ に残さない。
+        raise YnabApiError(f"YNAB APIへの接続に失敗しました ({error_name})。")
 
     @staticmethod
     def _translate_error(e: httpx.HTTPStatusError) -> YnabApiError:
