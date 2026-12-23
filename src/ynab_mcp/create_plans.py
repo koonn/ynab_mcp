@@ -341,7 +341,6 @@ def find_discrepancies(item: dict, actual: dict, scheduled: bool) -> list[dict]:
         ("account_id", item["account_id"], actual.get("account_id")),
         ("category_id", item["category_id"], actual.get("category_id")),
         ("amount", item["amount"], actual.get("amount")),
-        ("payee_name", item["payee_name"], _blank(actual.get("payee_name"))),
         ("memo", item["memo"], _blank(actual.get("memo"))),
         ("flag_color", item["flag_color"], actual.get("flag_color")),
         ("transfer_account_id", None, actual.get("transfer_account_id")),
@@ -358,8 +357,32 @@ def find_discrepancies(item: dict, actual: dict, scheduled: bool) -> list[dict]:
             ("cleared", item["cleared"], actual.get("cleared")),
             ("approved", item["approved"], actual.get("approved")),
         ]
-    return [
+    found = [
         {"field": field, "requested": requested, "actual": got}
         for field, requested, got in pairs
         if requested != got
     ]
+    name = _blank(actual.get("payee_name"))
+    if not same_payee_name(item["payee_name"], name, scheduled):
+        found.append({"field": "payee_name", "requested": item["payee_name"], "actual": name})
+    return found
+
+
+def same_payee_name(requested: str, actual: Any, scheduled: bool) -> bool:
+    """送った payee_name と付いた名前が同じ支払先を指すか。
+
+    取引の作成・更新は、大文字・小文字を区別せず既存の支払先を使う(YNAB API v1.92)。
+    予定取引はそう書かれていないので、文字どおりに比べる。
+    """
+    if scheduled or not isinstance(actual, str):
+        return requested == actual
+    return requested.lower() == actual.lower()
+
+
+def compared_fields(scheduled: bool) -> list[str]:
+    """find_discrepancies が読み直しの応答に要る欄。"""
+    common = ["account_id", "category_id", "amount", "payee_name", "memo", "flag_color"]
+    common += ["transfer_account_id", "deleted"]
+    if scheduled:
+        return common + ["date_first", "frequency"]
+    return common + ["date", "cleared", "approved"]

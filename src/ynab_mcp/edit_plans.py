@@ -26,6 +26,7 @@ from .create_plans import (
     add_years,
     resolve_account,
     resolve_category,
+    same_payee_name,
 )
 from .writes import SUBTRANSACTION_FIELDS, ChangeRequestError, scheduled_state
 
@@ -534,9 +535,12 @@ def plan_scheduled_edit(
         "frequency": new.get("frequency", state["frequency"]),
         **_payee_body(state, new),
     }
-    expected = {**_expected_from(state, new), "frequency": body["frequency"]}
-    if "date" in new:
-        expected["date"] = new["date"]
+    # date を指定しない修正でも、次回日がプレビューのときから動いていないことを照合する
+    expected = {
+        **_expected_from(state, new),
+        "frequency": body["frequency"],
+        "date_next": new.get("date", state["date_next"]),
+    }
     plan = {
         "item": state,
         "after": _after_state(state, changes, "date_next"),
@@ -555,24 +559,19 @@ def find_edit_discrepancies(expected: dict, actual: dict, scheduled: bool) -> li
     pairs = [
         (key, value, _blank(actual.get(key)) if key in ("memo", "payee_name") else actual.get(key))
         for key, value in expected.items()
-        if key != "date"
     ]
     pairs += [
         ("transfer_account_id", None, actual.get("transfer_account_id")),
         ("deleted", False, bool(actual.get("deleted"))),
     ]
-    if "date" in expected:
-        if scheduled:
-            # 予定取引の date がどちらに反映されるかは API 仕様に書かれていない(first / next)
-            ok = expected["date"] in (actual.get("date_first"), actual.get("date_next"))
-            if not ok:
-                pairs.append(("date", expected["date"], actual.get("date_next")))
-        else:
-            pairs.append(("date", expected["date"], actual.get("date")))
     return [
         {"field": field, "requested": requested, "actual": got}
         for field, requested, got in pairs
-        if requested != got
+        if not (
+            same_payee_name(requested, got, scheduled)
+            if field == "payee_name"
+            else requested == got
+        )
     ]
 
 

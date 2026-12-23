@@ -8,16 +8,31 @@
 予定取引の削除は別の組: preview_delete_scheduled_transaction → apply_delete_scheduled_transaction。
 確認トークンは種類ごとに別で、割り当て・目標のトークンでは削除できず、逆もできない。
 
+送った後の結果は apply_flow の約束に従う(確かめられたときだけ applied=true)。
+
 どれも環境変数 YNAB_ALLOW_WRITE=1 のときだけ動く。記録済みの取引・カテゴリ・口座・予算の削除や、
 予定取引の作成・編集は扱わない。
 """
 
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal, NotRequired, TypedDict
 from uuid import uuid4
 
 from mcp.server.fastmcp import Context
 
 from . import aggregations, writes
+from .apply_flow import (
+    RETRY_NOTE,
+    Attempt,
+    Unverifiable,
+    describe_error,
+    require_amount,
+    require_fields,
+    safe,
+    safe_rows,
+    send_once,
+    utf8_safe,
+)
 from .client import (
     WRITE_DISABLED_MESSAGE,
     YnabApiError,
@@ -31,12 +46,6 @@ from .tools import _amounts, _client, _resolve_budget_id
 APPLY_NOTE = (
     "まだ何も書き込んでいない。この内容をユーザーに見せ、明示的な同意を得てから "
     "apply_budget_changes に confirmation_token を渡すこと。同意が無ければ適用しない。"
-)
-
-RETRY_NOTE = (
-    "自動で再送しない。二重入力・二重適用を避けるため、YNAB(list_transactions / "
-    "list_scheduled_transactions / list_payees)で実際の状態を確かめてから、"
-    "必要ならプレビューからやり直すこと。"
 )
 
 
@@ -148,6 +157,8 @@ async def preview_targets(
     何も書き込まない。各カテゴリの今の目標と、送る変更内容を返す。goal_target は通貨単位か
     goal_target_milliunits。goal_frequency(monthly/weekly/yearly)を指定すると既存の目標を
     その周期の NEED 目標に置き換える(yearly は goal_target_date 必須)。
+    goal_target の 0 は目標の解除(クレジットカード支払いの完済目標を除く)で、結果の effect に
+    そう出る。0 は周期・期日などの目標の設定と一緒には指定できない。
     結果をユーザーに見せて同意を得てから apply_budget_changes を呼ぶこと。
     """
     _require_write()
@@ -169,6 +180,7 @@ async def preview_targets(
                 "category_group_name": i["category_group_name"],
                 "before": _goal_view(i["before"]),
                 "requested": _goal_view(i["body"]),
+                **({"effect": "目標を解除する"} if writes.zero_removes(i) else {}),
             }
             for i in plan["items"]
         ],
@@ -182,7 +194,11 @@ async def apply_budget_changes(ctx: Context, confirmation_token: str) -> dict:
 
     ユーザーがプレビュー内容に同意したときだけ呼ぶこと。トークンは1回限り・10分で失効。
     プレビュー後に YNAB 側の値(対象カテゴリの額・目標、その月の Ready to Assign)が
-    変わっていたら何も書かずに止める。適用後は読み直して反映後の値を返す。
+    変わっていたら何も書かずに止める。適用後は読み直して照合し、全件が頼んだとおりと確かめられた
+    ときだけ applied=true・status="confirmed" を返す。1件ごとの status は changes に入る:
+    confirmed / mismatch(読み直すと違う) / unconfirmed(確かめられない) /
+    send_failed(YNAB が断った) / not_sent(前の失敗で送っていない)。
+    送信は自動で再送しない。applied=false のときは、確かめるまで送り直さないこと。
     """
     _require_write()
     settings = load_settings()
@@ -214,119 +230,269 @@ def _drift_error(drift: list[dict]) -> YnabApiError:
     )
 
 
-def _partial_error(done: list[str], error: Exception) -> YnabApiError:
-    return YnabApiError(
-        f"途中で失敗しました: {error} 。適用済み(記録済み)のカテゴリ: {done or 'なし'}。"
-        "残りは書き込んでいません。get_categories で状態を確かめてください。"
+BUDGET_STATUS_LABELS = (
+    ("confirmed", "反映を確認"),
+    ("mismatch", "読み直すと頼んだ内容と違う"),
+    ("unconfirmed", "反映されたか未確認"),
+    ("send_failed", "YNAB が断った"),
+    ("not_sent", "まだ送っていない"),
+)
+
+
+async def _send_each(
+    log_path, items: list[dict], log_bases: list[dict], send: Callable[[dict], Awaitable[Any]]
+) -> tuple[list[Attempt], list[dict], str | None]:
+    """1件ずつ「記録して送る」。1件でも失敗したら残りは送らない。
+
+    戻り値は (記録, 1件ごとの送信の結果, 記録の失敗の理由)。
+    """
+    attempt_id = uuid4().hex
+    attempts = [Attempt(log_path, base, attempt_id) for base in log_bases]
+    sends: list[dict] = []
+    stopped, log_error = False, None
+    for index, (item, attempt) in enumerate(zip(items, attempts, strict=True)):
+        entry = {"sent": False, "rejected": False, "send_error": None}
+        sends.append(entry)
+        if stopped:
+            continue
+        try:
+            attempt.before_send()
+        except Exception as e:
+            if index == 0:  # まだ何も送っていないので、例外で止めてよい
+                raise
+            stopped = True
+            log_error = f"変更記録へ書けないため、残りを送りませんでした: {describe_error(e)}"
+            continue
+        _, send_error, rejected = await send_once(lambda item=item: send(item))
+        entry.update(sent=True, rejected=rejected, send_error=send_error)
+        stopped = send_error is not None
+    return attempts, sends, log_error
+
+
+def _finish_budget(
+    result: dict,
+    changes: list[dict],
+    attempts: list[Attempt],
+    sends: list[dict],
+    checks: list[tuple[list[dict] | None, Any, str | None]],
+    reread_error: str | None,
+    log_error: str | None,
+) -> dict:
+    """1件ごとの status を決めて記録し、全体の結果をまとめる。
+
+    checks は1件ごとの (食い違い, 読み直した実体, 確かめられない理由)。
+    """
+    problems = []
+    for change, attempt, entry, (discrepancies, actual, problem) in zip(
+        changes, attempts, sends, checks, strict=True
+    ):
+        if not entry["sent"]:
+            status, discrepancies, actual = "not_sent", [], None
+        elif entry["rejected"]:
+            status, discrepancies = "send_failed", []
+        elif reread_error or problem:
+            status, discrepancies = "unconfirmed", []
+        else:
+            status = "mismatch" if discrepancies else "confirmed"
+        outcome = {
+            "status": status,
+            "discrepancies": safe_rows(discrepancies),
+            "send_error": entry["send_error"],
+            "reread_error": (reread_error or problem) if status == "unconfirmed" else None,
+        }
+        if status == "unconfirmed" and not reread_error:
+            problems.append(f"{change['category_name']}: {problem}")
+        log_error = attempt.record({**outcome, "actual": actual}) or log_error
+        change.update(applied=status == "confirmed", **outcome)
+
+    reread_error = reread_error or safe("".join(problems)) or None
+    statuses = [c["status"] for c in changes]
+    # 全体の status は、利用者が先に知るべきものを選ぶ
+    order = ("unconfirmed", "mismatch", "send_failed", "not_sent", "confirmed")
+    status = next(s for s in order if s in statuses)
+    result.update(
+        applied=status == "confirmed",
+        confirmed=status == "confirmed",
+        status=status,
+        attempt_id=attempts[0].attempt_id,
+        discrepancies=[
+            {"category_id": c["category_id"], **d} for c in changes for d in c["discrepancies"]
+        ],
+        send_error=next((e["send_error"] for e in sends if e["send_error"]), None),
+        reread_error=reread_error,
+        changes=changes,
     )
+    if status != "confirmed":
+        groups = "".join(
+            f"{label}: {'、'.join(names)}。"
+            for key, label in BUDGET_STATUS_LABELS
+            if (names := [c["category_name"] for c in changes if c["status"] == key])
+        )
+        result["warning"] = safe(
+            f"すべては反映を確認できていない。{groups}{reread_error or ''}{RETRY_NOTE}"
+        )
+    if log_error:
+        result["log_error"] = log_error
+    return result
 
 
 async def _apply_assignments(client: YnabClient, pending: writes.PendingPlan, log_path) -> dict:
     plan, budget_id, month = pending.plan, pending.budget_id, pending.month
-    category_ids = [i["category_id"] for i in plan["items"]]
+    items = plan["items"]
+    category_ids = [i["category_id"] for i in items]
     current = await client.get_month(budget_id, month, fresh=True)
     drift = writes.find_drift(plan["snapshot"], writes.assignment_snapshot(current, category_ids))
     if drift:
         raise _drift_error(drift)
 
-    done: list[str] = []
-    for item in plan["items"]:
+    log_bases = [
+        {
+            "kind": "assignment",
+            "budget_id": budget_id,
+            "month": month,
+            "category_id": i["category_id"],
+            "category_name": i["category_name"],
+            "before_milliunits": i["before"],
+            "after_milliunits": i["after"],
+            "planned_category_ids": category_ids,
+        }
+        for i in items
+    ]
+    attempts, sends, log_error = await _send_each(
+        log_path,
+        items,
+        log_bases,
+        lambda item: client.update_month_category(
+            budget_id, month, item["category_id"], item["after"]
+        ),
+    )
+
+    reread_error = ready_to_assign = None
+    by_id: dict = {}
+    try:
+        reread = await client.get_month(budget_id, month, fresh=True)
+        if reread["month"] != month:
+            raise ValueError("違う月の応答が返った")
+        by_id = {c["id"]: c for c in reread["categories"]}
+        require_amount(reread, "to_be_budgeted")
+        ready_to_assign = reread["to_be_budgeted"]
+    except Exception as e:
+        by_id = {}
+        reread_error = f"書き込み後の読み直しに失敗した: {describe_error(e)}"
+
+    changes, checks = [], []
+    for item in items:
+        category = by_id.get(item["category_id"])
+        now = discrepancies = problem = None
         try:
-            await client.update_month_category(budget_id, month, item["category_id"], item["after"])
-        except YnabApiError as e:
-            raise _partial_error(done, e) from e
-        writes.append_log(
-            log_path,
+            if category is None:
+                raise Unverifiable("読み直しの応答にこのカテゴリが無い。")
+            require_amount(category, "budgeted")
+            now = category["budgeted"]
+            discrepancies = (
+                []
+                if now == item["after"]
+                else [{"field": "budgeted", "requested": item["after"], "actual": now}]
+            )
+        except Unverifiable as e:
+            problem = str(e)
+        checks.append((discrepancies, category, problem))
+        changes.append(
             {
-                "kind": "assignment",
-                "budget_id": budget_id,
-                "month": month,
                 "category_id": item["category_id"],
                 "category_name": item["category_name"],
-                "before_milliunits": item["before"],
-                "after_milliunits": item["after"],
-            },
+                **_amounts(
+                    {"before": item["before"], "requested": item["after"]}, "before", "requested"
+                ),
+                "now_milliunits": now,
+                "now": None if now is None else aggregations.milli_to_currency(now),
+                "matches_request": None if now is None else now == item["after"],
+            }
         )
-        done.append(item["category_name"])
 
-    reread = await client.get_month(budget_id, month, fresh=True)
-    by_id = {c["id"]: c for c in reread["categories"]}
-    return {
-        "applied": True,
+    result = {
         "kind": "assignments",
         "budget_id": budget_id,
         "month": month,
-        "changes": [
-            {
-                "category_id": i["category_id"],
-                "category_name": i["category_name"],
-                **_amounts(
-                    {
-                        "before": i["before"],
-                        "requested": i["after"],
-                        "now": by_id[i["category_id"]]["budgeted"],
-                    },
-                    "before",
-                    "requested",
-                    "now",
-                ),
-                "matches_request": by_id[i["category_id"]]["budgeted"] == i["after"],
-            }
-            for i in plan["items"]
-        ],
-        "ready_to_assign": _amounts(
-            {"before": plan["ready_to_assign_before"], "now": reread["to_be_budgeted"]},
-            "before",
-            "now",
-        ),
+        "ready_to_assign": {
+            **_amounts({"before": plan["ready_to_assign_before"]}, "before"),
+            "now_milliunits": ready_to_assign,
+            "now": None
+            if ready_to_assign is None
+            else aggregations.milli_to_currency(ready_to_assign),
+        },
     }
+    return _finish_budget(result, changes, attempts, sends, checks, reread_error, log_error)
 
 
 async def _apply_targets(client: YnabClient, pending: writes.PendingPlan, log_path) -> dict:
     plan, budget_id = pending.plan, pending.budget_id
-    category_ids = [i["category_id"] for i in plan["items"]]
+    items = plan["items"]
+    category_ids = [i["category_id"] for i in items]
     current = await client.get_categories(budget_id, fresh=True)
     drift = writes.find_drift(plan["snapshot"], writes.target_snapshot(current, category_ids))
     if drift:
         raise _drift_error(drift)
 
-    done: list[str] = []
-    for item in plan["items"]:
+    log_bases = [
+        {
+            "kind": "target",
+            "budget_id": budget_id,
+            "month": None,
+            "category_id": i["category_id"],
+            "category_name": i["category_name"],
+            "before": i["before"],
+            "after": i["body"],
+            "planned_category_ids": category_ids,
+        }
+        for i in items
+    ]
+    attempts, sends, log_error = await _send_each(
+        log_path,
+        items,
+        log_bases,
+        lambda item: client.update_category(budget_id, item["category_id"], item["body"]),
+    )
+
+    reread_error = None
+    by_id: dict = {}
+    try:
+        reread = await client.get_categories(budget_id, fresh=True)
+        by_id = {c["id"]: c for g in reread for c in g.get("categories", [])}
+    except Exception as e:
+        reread_error = f"書き込み後の読み直しに失敗した: {describe_error(e)}"
+
+    changes, checks = [], []
+    for item in items:
+        category = by_id.get(item["category_id"])
+        now = discrepancies = problem = None
         try:
-            await client.update_category(budget_id, item["category_id"], item["body"])
-        except YnabApiError as e:
-            raise _partial_error(done, e) from e
-        writes.append_log(
-            log_path,
+            if category is None:
+                raise Unverifiable("読み直しの応答にこのカテゴリが無い。")
+            expected = writes.expected_goal(item)
+            require_fields(category, list(expected))
+            if "goal_target" in expected:
+                require_amount(category, "goal_target", nullable=True)
+            discrepancies = writes.target_discrepancies(item, category)
+            now = safe(_goal_view(writes.goal_state(category)))
+        except Unverifiable as e:
+            problem = str(e)
+        except Exception as e:
+            problem = f"読み直した内容を読み取れない: {describe_error(e)}"
+        checks.append((discrepancies, category, problem))
+        changes.append(
             {
-                "kind": "target",
-                "budget_id": budget_id,
-                "month": None,
                 "category_id": item["category_id"],
                 "category_name": item["category_name"],
-                "before": item["before"],
-                "after": item["body"],
-            },
-        )
-        done.append(item["category_name"])
-
-    reread = await client.get_categories(budget_id, fresh=True)
-    by_id = {c["id"]: c for g in reread for c in g.get("categories", [])}
-    return {
-        "applied": True,
-        "kind": "targets",
-        "budget_id": budget_id,
-        "changes": [
-            {
-                "category_id": i["category_id"],
-                "category_name": i["category_name"],
-                "before": _goal_view(i["before"]),
-                "requested": _goal_view(i["body"]),
-                "now": _goal_view(writes.goal_state(by_id[i["category_id"]])),
+                "before": _goal_view(item["before"]),
+                "requested": _goal_view(item["body"]),
+                "now": now,
+                "matches_request": None if problem or discrepancies is None else not discrepancies,
             }
-            for i in plan["items"]
-        ],
-    }
+        )
+
+    result = {"kind": "targets", "budget_id": budget_id}
+    return _finish_budget(result, changes, attempts, sends, checks, reread_error, log_error)
 
 
 # --- 予定取引の削除 -----------------------------------------------------------------
@@ -373,17 +539,6 @@ async def preview_delete_scheduled_transaction(
     }
 
 
-def _utf8_safe(value: Any) -> Any:
-    """UTF-8 にできない文字(対になっていないサロゲート)を \\udXXX の表記に置き換える。"""
-    if isinstance(value, str):
-        return value.encode("utf-8", "backslashreplace").decode("utf-8")
-    if isinstance(value, dict):
-        return {_utf8_safe(k): _utf8_safe(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_utf8_safe(v) for v in value]
-    return value
-
-
 @mcp.tool()
 async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: str) -> dict:
     """[書き込み・2段目] プレビューで発行した確認トークンの予定取引を YNAB から削除する。
@@ -413,7 +568,7 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
         raise _drift_error(drift)
 
     # 戻り値に入れる対象の表示は送る前に作る(送った後に失敗しうる処理を減らす)
-    view = _utf8_safe(_scheduled_view(item))
+    view = utf8_safe(_scheduled_view(item))
     log_base = {
         "kind": "scheduled_transaction_delete",
         "budget_id": budget_id,
@@ -464,7 +619,7 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
         reread_error = f"{type(e).__name__}: {e}"
 
     gone = reason is None
-    outcome = _utf8_safe(
+    outcome = utf8_safe(
         {
             "status": "confirmed" if gone else "unconfirmed",
             "unconfirmed_reason": reason,
@@ -499,14 +654,5 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
         )
         result["warning"] = f"削除は未確認。{found}{DELETE_UNCONFIRMED_NOTE}"
     if log_error:
-        result["log_error"] = _utf8_safe(log_error)
+        result["log_error"] = utf8_safe(log_error)
     return result
-
-
-def _try_log(path, record: dict) -> str | None:
-    """書き込み後の変更記録。書けなくても例外にせず、理由を返す(書き込みは済んでいるため)。"""
-    try:
-        writes.append_log(path, record)
-    except OSError as e:
-        return f"書き込み後に変更記録へ書けませんでした: {e}"
-    return None

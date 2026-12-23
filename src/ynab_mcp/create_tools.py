@@ -3,7 +3,8 @@
 1. preview_create_transaction / preview_create_scheduled_transaction: 何も書かずに、解決済みの
    内容(口座名・カテゴリ名とグループ名・支払先・日付・頻度・符号つき金額など)と確認トークンを返す。
 2. apply_create_transaction / apply_create_scheduled_transaction: トークンを受けて作成し、
-   キャッシュを使わず読み直して、頼んだとおりか照合した結果(confirmed)を返す。
+   キャッシュを使わず読み直して照合する。頼んだとおりと確かめられたときだけ applied=true。
+   status は confirmed / mismatch / unconfirmed / send_failed。
 
 金額は amount(円・常に正)と direction(expense / income)で受ける。符号は direction だけで決まる。
 作成の送信は自動で再送しない(送ったか不明な失敗を繰り返すと二重入力になるため)。
@@ -15,11 +16,20 @@ from typing import Literal
 from mcp.server.fastmcp import Context
 
 from . import create_plans, writes
-from .client import YnabApiError, YnabClient
+from .apply_flow import (
+    Attempt,
+    Unverifiable,
+    apply_once,
+    require_amount,
+    require_entity,
+    require_fields,
+    since_date_hint,
+)
+from .client import YnabClient
 from .config import load_settings
 from .server import mcp
 from .tools import _amounts, _client, _resolve_budget_id
-from .write_tools import RETRY_NOTE, _drift_error, _pending, _require_write, _try_log
+from .write_tools import _drift_error, _pending, _require_write
 
 Direction = Literal["expense", "income"]
 FlagColor = Literal["red", "orange", "yellow", "green", "blue", "purple"]
@@ -202,66 +212,41 @@ async def _apply(ctx: Context, token: str, kind: str, scheduled: bool) -> dict:
 
     log_kind = "scheduled_transaction_create" if scheduled else "transaction_create"
     log_base = {"kind": log_kind, "budget_id": budget_id, "requested": item}
-    try:
-        if scheduled:
-            response = await client.create_scheduled_transaction(
-                budget_id, create_plans.scheduled_body(item)
-            )
-            created = response.get("scheduled_transaction") or {}
-        else:
-            response = await client.create_transaction(
-                budget_id, create_plans.transaction_body(item)
-            )
-            created = response.get("transaction") or {}
-    except YnabApiError as e:
-        _try_log(settings.write_log_path, {**log_base, "status": "send_failed", "error": str(e)})
-        raise YnabApiError(
-            f"作成の送信が失敗しました: {e} 。作成されたかどうか確認できていません。{RETRY_NOTE}"
-        ) from e
+    key = "scheduled_transaction" if scheduled else "transaction"
+    create = client.create_scheduled_transaction if scheduled else client.create_transaction
+    body = (create_plans.scheduled_body if scheduled else create_plans.transaction_body)(item)
+    get = client.get_scheduled_transaction if scheduled else client.get_transaction
+    extra = {"created_id": None, "applied_payee_name": None}
+    requested_view = _view(item)
 
-    created_id = created.get("id") or next(iter(response.get("transaction_ids") or []), None)
-    status, discrepancies, actual, problem = "unconfirmed", [], None, None
-    if not created_id:
-        problem = "API の応答に作成された id が無く、読み直せない。"
-    else:
-        try:
-            if scheduled:
-                actual = await client.get_scheduled_transaction(budget_id, created_id)
-            else:
-                actual = await client.get_transaction(budget_id, created_id)
-        except YnabApiError as e:
-            problem = f"作成後の読み直しに失敗した: {e}"
-    if actual is not None:
-        discrepancies = create_plans.find_discrepancies(item, actual, scheduled)
-        status = "mismatch" if discrepancies else "confirmed"
+    async def check(response, found):
+        if response is None:
+            raise Unverifiable("応答が無いため作成された id が分からず、読み直せない。")
+        created = response.get(key) or {}
+        created_id = created.get("id") or next(iter(response.get("transaction_ids") or []), None)
+        if not isinstance(created_id, str) or not created_id:
+            raise Unverifiable("API の応答に作成された id が無く、読み直せない。")
+        extra["created_id"] = created_id
+        found["actual"] = actual = await get(budget_id, created_id)
+        require_entity(actual, created_id)
+        require_fields(actual, create_plans.compared_fields(scheduled))
+        require_amount(actual, "amount")
+        extra["applied_payee_name"] = actual["payee_name"]
+        return create_plans.find_discrepancies(item, actual, scheduled)
 
-    log_error = _try_log(
-        settings.write_log_path,
-        {
-            **log_base,
-            "status": status,
-            "created_id": created_id,
-            "discrepancies": discrepancies,
-            "actual": actual,
-            "problem": problem,
-        },
+    outcome = await apply_once(
+        Attempt(settings.write_log_path, log_base),
+        lambda: create(budget_id, body),
+        check,
+        extra,
+        hint="" if scheduled else since_date_hint(item["date"]),
     )
-    result = {
-        "applied": True,
+    return {
         "kind": kind,
         "budget_id": budget_id,
-        "created_id": created_id,
-        "requested": _view(item),
-        "status": status,
-        "confirmed": status == "confirmed",
-        "discrepancies": discrepancies,
+        "requested": requested_view,
+        **outcome,
     }
-    if status != "confirmed":
-        reason = problem or "読み直した内容が頼んだ内容と食い違っている(discrepancies)。"
-        result["warning"] = f"作成を送ったが、内容を確認できていない。{reason}{RETRY_NOTE}"
-    if log_error:
-        result["log_error"] = log_error
-    return result
 
 
 @mcp.tool()
@@ -269,8 +254,10 @@ async def apply_create_transaction(ctx: Context, confirmation_token: str) -> dic
     """[書き込み・2段目] プレビューで発行した確認トークンの取引を YNAB に作成する。
 
     ユーザーがプレビュー内容に明示的に同意したときだけ呼ぶこと。トークンは1回限り・10分で失効。
-    作成後にキャッシュを使わず読み直して照合し、confirmed(true/false)と食い違いを返す。
-    confirmed が false なら未確認なので、自動で再送せず YNAB で状態を確かめること(二重入力防止)。
+    作成後にキャッシュを使わず読み直して頼んだとおりと確かめられたときだけ applied=true・
+    status="confirmed"。それ以外は applied=false で、status は mismatch / unconfirmed /
+    send_failed(YNAB が断った)。applied=false でも作られていることがあるので、自動で再送せず、
+    YNAB で状態を確かめるまで送り直さないこと(二重入力防止)。
     """
     return await _apply(ctx, confirmation_token, "transaction_create", scheduled=False)
 
@@ -280,7 +267,9 @@ async def apply_create_scheduled_transaction(ctx: Context, confirmation_token: s
     """[書き込み・2段目] プレビューで発行した確認トークンの予定取引を YNAB に作成する。
 
     ユーザーがプレビュー内容に明示的に同意したときだけ呼ぶこと。トークンは1回限り・10分で失効。
-    作成後にキャッシュを使わず読み直して照合し、confirmed(true/false)と食い違いを返す。
-    confirmed が false なら未確認なので、自動で再送せず YNAB で状態を確かめること(二重入力防止)。
+    作成後にキャッシュを使わず読み直して頼んだとおりと確かめられたときだけ applied=true・
+    status="confirmed"。それ以外は applied=false で、status は mismatch / unconfirmed /
+    send_failed(YNAB が断った)。applied=false でも作られていることがあるので、自動で再送せず、
+    YNAB で状態を確かめるまで送り直さないこと(二重入力防止)。
     """
     return await _apply(ctx, confirmation_token, "scheduled_create", scheduled=True)

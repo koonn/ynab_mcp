@@ -55,6 +55,10 @@ SUBTRANSACTION_FIELDS = (
     "transfer_account_id",
 )
 GOAL_FREQUENCIES = ("monthly", "weekly", "yearly")
+# クレジットカードの支払いカテゴリが入るグループ(API に専用の欄は無いので名前で見分ける)
+CREDIT_CARD_GROUP = "Credit Card Payments"
+# goal_frequency は、読み直しでは goal_cadence の値で返る
+GOAL_CADENCES = {"monthly": 1, "weekly": 2, "yearly": 13}
 
 
 class ChangeRequestError(ValueError):
@@ -197,19 +201,32 @@ def plan_targets(category_groups: list[dict], requests: list[dict]) -> dict:
         raise ChangeRequestError("変更が1件も指定されていません。")
     _check_unique([r.get("category_id") for r in requests])
     categories = {c["id"]: c for g in category_groups for c in g.get("categories", [])}
+    credit_card_ids = {
+        c["id"]
+        for g in category_groups
+        if g.get("name") == CREDIT_CARD_GROUP
+        for c in g.get("categories", [])
+    }
 
     items = []
     for request in requests:
         category = _live(categories, request.get("category_id"))
-        items.append(
-            {
-                "category_id": category["id"],
-                "category_name": category["name"],
-                "category_group_name": category.get("category_group_name"),
-                "before": goal_state(category),
-                "body": target_body(request),
-            }
-        )
+        item = {
+            "category_id": category["id"],
+            "category_name": category["name"],
+            "category_group_name": category.get("category_group_name"),
+            "before": goal_state(category),
+            "body": target_body(request),
+            "credit_card": category["id"] in credit_card_ids,
+        }
+        # 解除になる 0 に周期や期日を添えると、見せた変更と違うことが起きる
+        if zero_removes(item) and len(item["body"]) > 1:
+            raise ChangeRequestError(
+                f"{category['name']}: 目標額 0 は目標の解除なので、周期・期日などの目標の設定とは"
+                "一緒に指定できません。目標を外すなら、金額だけを 0 にするか、"
+                "clear_target=true を指定してください。"
+            )
+        items.append(item)
     return {
         "items": items,
         "snapshot": target_snapshot(category_groups, [i["category_id"] for i in items]),
@@ -222,6 +239,53 @@ def target_snapshot(category_groups: list[dict], category_ids: list[str]) -> dic
         f"goal:{cid}": None if cid not in categories else goal_state(categories[cid])
         for cid in category_ids
     }
+
+
+def target_discrepancies(item: dict, category: dict) -> list[dict]:
+    """目標の変更(計画の1件)と、読み直したカテゴリの食い違いを返す(空なら一致)。"""
+    expected = expected_goal(item)
+    missing = object()
+    found = []
+    for key, value in expected.items():
+        actual = category.get(key, missing)
+        # 外した後の goal_target は 0 で返っても外れたとみなす
+        removed = key == "goal_target" and value is None and actual == 0
+        if actual != value and not removed:
+            found.append(
+                {"field": key, "requested": value, "actual": None if actual is missing else actual}
+            )
+    return found
+
+
+def _zero_is_amount(item: dict) -> bool:
+    """goal_target の 0 が目標額になるのは、クレジットカード支払いの TBD(期限までに完済)だけ。"""
+    return item["credit_card"] and (
+        item["before"]["goal_type"] == "TBD" or "goal_target_date" in item["body"]
+    )
+
+
+def zero_removes(item: dict) -> bool:
+    """goal_target に 0 を送ることで目標が外れるか。"""
+    return item["body"].get("goal_target") == 0 and not _zero_is_amount(item)
+
+
+def expected_goal(item: dict) -> dict:
+    """目標の変更(計画の1件)の後に、読み直したカテゴリが持つはずの値。
+
+    goal_target は null でも 0 でも目標が外れる(YNAB API v1.90)。ただしクレジットカード支払いの
+    TBD(期限までに完済)の目標だけは 0 が有効な目標額。
+    """
+    body = item["body"]
+    if zero_removes(item) or ("goal_target" in body and body["goal_target"] is None):
+        return {"goal_type": None, "goal_target": None}
+    expected = {k: v for k, v in body.items() if k != "goal_frequency"}
+    if body.get("goal_target") == 0:  # ここに来る 0 は目標額
+        expected["goal_type"] = "TBD"
+    if "goal_frequency" in body:
+        expected["goal_type"] = "NEED"
+        expected["goal_cadence"] = GOAL_CADENCES[body["goal_frequency"]]
+        expected["goal_cadence_frequency"] = 1
+    return expected
 
 
 # --- 予定取引の削除 ---------------------------------------------------------------
