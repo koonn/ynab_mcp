@@ -113,11 +113,17 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 `apply_*`（予定取引の削除を含む）は、読み直して頼んだとおりと確かめられたときだけ `applied: true`・`status: confirmed` を返す。それ以外は `applied: false` で、例外にせず次の `status` を返す（予定取引の削除は上の説明のとおり）。
 
 - `mismatch` — 読み直すと頼んだ内容と違う。何が違うかは `discrepancies`
-- `unconfirmed` — 反映されたかどうか確かめられない（読み直せない・読み直しの中身が対象を示さない）。理由は `send_error` / `reread_error`
+- `unconfirmed` — 反映されたかどうか確かめられない（読み直せない・読み直しの中身が対象を示さない・対象のカテゴリや照合に要る欄が無い・予定取引で `date_first` だけが指定日）。理由は `send_error` / `reread_error`
 - `send_failed` — YNAB が要求を断った（400 など）。反映されていない
 - `not_sent` — `apply_budget_changes` で、前の失敗のため送っていない
 
-`apply_budget_changes` は `changes` の1件ごとにこの `status` を持つ。どの場合も自動で再送しない。**YNAB の画面か読み直しで状態を確かめるまで、送り直さない。**
+`apply_budget_changes` は `changes` の1件ごとにこの `status` を持つ。
+
+- 取引の作成・修正では、支払先名の大文字・小文字だけの違いは反映済み（YNAB が既存の支払先を使う）。付いた名前は `applied_payee_name`
+- 予定取引の修正は、次回日（`date_next`）が指定日（指定しなければプレビューのときの値）のときだけ反映済み
+- 取引を確かめるときは、`list_transactions` に `since_date`（警告に出る日付）を指定する。省くと直近1年分しか出ない
+- 途中で取り消した場合は結果が返らず `result` の行も無い。変更記録の `before_send` の行があるものが送ったもの（結果は未確認）、`planned_category_ids` にあって行が無いものが送っていないもの
+どの場合も自動で再送しない。**YNAB の画面か読み直しで状態を確かめるまで、送り直さない。**
 
 ## 書き込み
 

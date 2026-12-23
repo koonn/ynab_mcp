@@ -135,7 +135,7 @@ class YnabClient:
             )
         if status == 429:
             return YnabApiError(
-                "YNAB APIのレート制限(200/時)に達しました。しばらく待って再試行してください。"
+                "YNAB APIのレート制限(200/時)に達しました。しばらく時間を置く必要があります。"
             )
         if status == 400:
             try:

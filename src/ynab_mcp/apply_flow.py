@@ -28,6 +28,10 @@ WARNINGS = {
 }
 
 
+# YNAB の金額は int64 の milliunits
+INT64 = range(-(2**63), 2**63)
+
+
 class Unverifiable(Exception):
     """読み直しの応答から、反映されたかどうかを確かめられない。"""
 
@@ -59,9 +63,17 @@ def safe_rows(rows: list[dict]) -> list[dict]:
 
 
 def describe_error(error: Exception) -> str:
-    if isinstance(error, YnabApiError):
+    if isinstance(error, (YnabApiError, Unverifiable)):
         return utf8_safe(str(error))
     return utf8_safe(f"{type(error).__name__}: {error}")
+
+
+def since_date_hint(*dates: str) -> str:
+    """取引の確かめ方の案内。list_transactions は since_date が無いと直近1年分しか返さない。"""
+    return (
+        "list_transactions は since_date が無いと直近1年分しか出ないため、"
+        f"since_date={min(dates)} を指定して確かめること。"
+    )
 
 
 def require_entity(value: Any, target_id: str) -> dict:
@@ -69,6 +81,23 @@ def require_entity(value: Any, target_id: str) -> dict:
     if not isinstance(value, dict) or value.get("id") != target_id:
         raise Unverifiable("読み直しの応答が対象のものではない(中身が空か、id が違うか無い)。")
     return value
+
+
+def require_fields(value: dict, keys: list[str]) -> None:
+    """照合に要る欄が読み直しの応答にあることを確かめる(null は値として照合する)。"""
+    missing = [key for key in keys if key not in value]
+    if missing:
+        raise Unverifiable(f"読み直しの応答に欄が無い: {', '.join(missing)}。")
+
+
+def require_amount(value: dict, key: str, nullable: bool = False) -> None:
+    """読み直した金額が int64 の整数であることを確かめる。"""
+    require_fields(value, [key])
+    amount = value[key]
+    if amount is None and nullable:
+        return
+    if type(amount) is not int or amount not in INT64:
+        raise Unverifiable(f"読み直した {key} が int64 の範囲の整数ではない。")
 
 
 class Attempt:
@@ -110,11 +139,13 @@ async def apply_once(
     send: Callable[[], Awaitable[Any]],
     check: Callable[[Any, dict], Awaitable[list[dict]]],
     extra: dict | None = None,
+    hint: str = "",
 ) -> dict:
     """記録 → 送信 → 読み直し → 記録を行い、戻り値に足す項目を返す。
 
     check(応答, found) は読み直して食い違いの一覧を返し、読み直した実体を found["actual"] に入れる。
     確かめられないときは例外を投げる。extra は check が埋める追加の項目(記録と戻り値の両方に入る)。
+    hint は confirmed でないときの warning に足す、確かめ方の案内。
     """
     extra = {} if extra is None else extra
     attempt.before_send()
@@ -150,7 +181,7 @@ async def apply_once(
         **safe(outcome),
     }
     if status != "confirmed":
-        result["warning"] = safe(f"{WARNINGS[status]}{reread_error or ''}{RETRY_NOTE}")
+        result["warning"] = safe(f"{WARNINGS[status]}{reread_error or ''}{hint}{RETRY_NOTE}")
     if log_error:
         result["log_error"] = log_error
     return result

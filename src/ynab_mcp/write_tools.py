@@ -24,7 +24,10 @@ from . import aggregations, writes
 from .apply_flow import (
     RETRY_NOTE,
     Attempt,
+    Unverifiable,
     describe_error,
+    require_amount,
+    require_fields,
     safe,
     safe_rows,
     send_once,
@@ -268,19 +271,23 @@ def _finish_budget(
     changes: list[dict],
     attempts: list[Attempt],
     sends: list[dict],
-    checks: list[tuple[list[dict], Any]],
+    checks: list[tuple[list[dict] | None, Any, str | None]],
     reread_error: str | None,
     log_error: str | None,
 ) -> dict:
-    """1件ごとの status を決めて記録し、全体の結果をまとめる。"""
-    for change, attempt, entry, (discrepancies, actual) in zip(
+    """1件ごとの status を決めて記録し、全体の結果をまとめる。
+
+    checks は1件ごとの (食い違い, 読み直した実体, 確かめられない理由)。
+    """
+    problems = []
+    for change, attempt, entry, (discrepancies, actual, problem) in zip(
         changes, attempts, sends, checks, strict=True
     ):
         if not entry["sent"]:
             status, discrepancies, actual = "not_sent", [], None
         elif entry["rejected"]:
             status, discrepancies = "send_failed", []
-        elif reread_error or discrepancies is None:
+        elif reread_error or problem:
             status, discrepancies = "unconfirmed", []
         else:
             status = "mismatch" if discrepancies else "confirmed"
@@ -288,11 +295,14 @@ def _finish_budget(
             "status": status,
             "discrepancies": safe_rows(discrepancies),
             "send_error": entry["send_error"],
-            "reread_error": reread_error if status == "unconfirmed" else None,
+            "reread_error": (reread_error or problem) if status == "unconfirmed" else None,
         }
+        if status == "unconfirmed" and not reread_error:
+            problems.append(f"{change['category_name']}: {problem}")
         log_error = attempt.record({**outcome, "actual": actual}) or log_error
         change.update(applied=status == "confirmed", **outcome)
 
+    reread_error = reread_error or safe("".join(problems)) or None
     statuses = [c["status"] for c in changes]
     # 全体の status は、利用者が先に知るべきものを選ぶ
     order = ("unconfirmed", "mismatch", "send_failed", "not_sent", "confirmed")
@@ -361,24 +371,29 @@ async def _apply_assignments(client: YnabClient, pending: writes.PendingPlan, lo
         if reread["month"] != month:
             raise ValueError("違う月の応答が返った")
         by_id = {c["id"]: c for c in reread["categories"]}
+        require_amount(reread, "to_be_budgeted")
         ready_to_assign = reread["to_be_budgeted"]
     except Exception as e:
+        by_id = {}
         reread_error = f"書き込み後の読み直しに失敗した: {describe_error(e)}"
 
     changes, checks = [], []
     for item in items:
         category = by_id.get(item["category_id"])
-        now = category.get("budgeted") if category else None
-        discrepancies = None  # 読み直しに無ければ確かめられない
-        if type(now) is int:
+        now = discrepancies = problem = None
+        try:
+            if category is None:
+                raise Unverifiable("読み直しの応答にこのカテゴリが無い。")
+            require_amount(category, "budgeted")
+            now = category["budgeted"]
             discrepancies = (
                 []
                 if now == item["after"]
                 else [{"field": "budgeted", "requested": item["after"], "actual": now}]
             )
-        else:
-            now = None
-        checks.append((discrepancies, category))
+        except Unverifiable as e:
+            problem = str(e)
+        checks.append((discrepancies, category, problem))
         changes.append(
             {
                 "category_id": item["category_id"],
@@ -392,8 +407,6 @@ async def _apply_assignments(client: YnabClient, pending: writes.PendingPlan, lo
             }
         )
 
-    if type(ready_to_assign) is not int:
-        ready_to_assign = None
     result = {
         "kind": "assignments",
         "budget_id": budget_id,
@@ -449,14 +462,21 @@ async def _apply_targets(client: YnabClient, pending: writes.PendingPlan, log_pa
     changes, checks = [], []
     for item in items:
         category = by_id.get(item["category_id"])
-        now = discrepancies = None
-        if category is not None:
-            try:
-                now = safe(_goal_view(writes.goal_state(category)))
-                discrepancies = writes.target_discrepancies(item["body"], category)
-            except Exception:
-                pass  # 読み取れない中身は未確認にする
-        checks.append((discrepancies, category))
+        now = discrepancies = problem = None
+        try:
+            if category is None:
+                raise Unverifiable("読み直しの応答にこのカテゴリが無い。")
+            expected = writes.expected_goal(item)
+            require_fields(category, list(expected))
+            if "goal_target" in expected:
+                require_amount(category, "goal_target", nullable=True)
+            discrepancies = writes.target_discrepancies(item, category)
+            now = safe(_goal_view(writes.goal_state(category)))
+        except Unverifiable as e:
+            problem = str(e)
+        except Exception as e:
+            problem = f"読み直した内容を読み取れない: {describe_error(e)}"
+        checks.append((discrepancies, category, problem))
         changes.append(
             {
                 "category_id": item["category_id"],
@@ -464,7 +484,7 @@ async def _apply_targets(client: YnabClient, pending: writes.PendingPlan, log_pa
                 "before": _goal_view(item["before"]),
                 "requested": _goal_view(item["body"]),
                 "now": now,
-                "matches_request": None if discrepancies is None else not discrepancies,
+                "matches_request": None if problem or discrepancies is None else not discrepancies,
             }
         )
 

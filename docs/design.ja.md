@@ -152,7 +152,7 @@ preview_assignments / preview_targets ──▶ 確認トークン ──(ユー
 2. 記録ファイルに追記できることを確かめる（記録できないなら書かない）。
 3. キャッシュを使わずに読み直し、プレビュー時の控えと照合する。控えは、割り当てなら対象カテゴリの `budgeted` とその月の `to_be_budgeted`、目標なら対象カテゴリの `goal_*` 7項目。1つでも違えば、何も書かずに「変わった項目」を添えてエラーを返す。
 4. 1件ずつ「`before_send` の行を書く → PATCH」を行う。失敗したら残りは送らない（YNAB API に複数カテゴリをまとめて書くトランザクションは無い）。1件目の行が書けなければ例外で止め、2件目以降で書けなければ例外にせず残りを `not_sent` にする。
-5. キャッシュを使わずに1回読み直し、1件ごとに照合して `result` の行を書く（詳しくは 4.9）。割り当ては `budgeted`（月の応答は `month` の一致も見る）、目標は送った項目。`goal_frequency` は読み直しでは `goal_type: NEED` と `goal_cadence`（月 1・週 2・年 13）、`goal_cadence_frequency: 1` で照合し、目標の解除は `goal_type` が `null` で `goal_target` が `null` か 0 なら一致とする（`goal_*` の返り方は実機未確認。違う形で返る場合は `mismatch` になる）。
+5. キャッシュを使わずに1回読み直し、1件ごとに照合して `result` の行を書く（詳しくは 4.9）。割り当ては `budgeted`（月の応答は `month` の一致と `to_be_budgeted` も見る）、目標は送った項目。`goal_frequency` は読み直しでは `goal_type: NEED` と `goal_cadence`（月 1・週 2・年 13）、`goal_cadence_frequency: 1` で照合し、目標の解除（`goal_target` に `null` か 0 を送る。クレジットカード支払いの `TBD` への 0 は除く。カテゴリはグループ名 `Credit Card Payments` で見分ける）は `goal_type` が `null` で `goal_target` が `null` か 0 なら一致とする（`goal_*` の返り方は実機未確認。違う形で返る場合は `mismatch` になる）。
 
 - Ready to Assign の変化を照合に含めるのは、別の割り当てや収入の取引で変わっていると、プレビューで見せた「Ready to Assign がどうなるか」が嘘になるため。収入が入っただけでも止まるが、プレビューし直せば済む。
 
@@ -193,7 +193,7 @@ preview_assignments / preview_targets ──▶ 確認トークン ──(ユー
 - **preview**（`edit_plans.plan_*`）: 対象と、口座・カテゴリ・支払先の一覧をキャッシュなしで読み、指定した項目だけを解決して「前→後」（`changes`）を作る。送信本体は今の値で埋めた全項目（置き換えで他の項目が消えないように）。出力は `{confirmation_token, expires_in_seconds, kind, budget_id, target_id, changes, before, after, warnings, note}`。金額の `changes` は milliunits と通貨と direction の両方。
 - **控え（snapshot）**: 対象の全項目（`transaction_state` / `scheduled_state`、分割を含む）と、変更後に使う口座・カテゴリ・支払先の名前（口座は閉鎖の有無も）。支払先の改名は、対象の状態と「新しい名前を使っている別の支払先の id」。
 - **apply**: ①トークンを種類つきで取り出す（違う種類は消費せず断る）②記録先へ追記できることを確かめる ③キャッシュなしで読み直して控えと照合（1項目でも違えば何も書かず中止）④`before_send` の行を書いて、PUT/DELETE/PATCH を1回だけ送る ⑤キャッシュなしで読み直し、期待値（変えない項目は前の値）と照合 ⑥`result` の行を書き、結果を返す（4.9）。取引の削除は、読み直しが 404、または `id` が一致して `deleted` が真偽値の `true` なら `confirmed`、`false` なら `mismatch`。
-- **予定取引の date**: API 仕様は `date` が `date_first` と `date_next` のどちらに反映されるかを書いていないため、変更した日付の照合はどちらかに一致すれば合格とする（実機未確認）。ただし新しい日付が変更前の `date_first` と同じときは、`date_next` の一致だけを合格とする。`date` を指定しないときは今の `date_next` を送る。次の日付が今日以前なら、YNAB が受け付けないので `date` の指定を求めてエラーにする。
+- **予定取引の date**: API 仕様は `date_first` を初回日、`date_next` を次回日と定義するが、PUT の `date` がどちらに反映されるかは書いていない（実機未確認）。日付を指定した修正は `date_next` の一致だけを `confirmed` とし、`date_first` だけが一致して他に違いが無ければ `unconfirmed`。結果と記録に読み直した `date_first` / `date_next` を入れる。`date` を指定しないときは今の `date_next` を送り、読み直しでも同じであることを照合する。次の日付が今日以前なら、YNAB が受け付けないので `date` の指定を求めてエラーにする。
 - **振替・分割**: 修正は対象外。取引の削除は警告（振替は相手側も消える）つきで可。
 - **書き込みの有効化**は Tool の入口と `client.py` の `_put` / `_delete` / `_patch` の2箇所。どれも成否にかかわらずキャッシュを全部捨てる。
 
@@ -203,8 +203,10 @@ preview_assignments / preview_targets ──▶ 確認トークン ──(ユー
 
 1. `before_send` の行（`status: unconfirmed`、`attempt_id`）を書く。書けなければ例外になり、送らない。
 2. 送る。1回だけ。例外は捕まえて `send_error` にする。`YnabApiError.rejected`（400・401・403・404・409・422・429）なら `send_failed` として読み直さない。それ以外の失敗は反映されたかもしれないので読み直す。
-3. 読み直す。中身の `id` が対象と一致しないもの（`null`・別の id・id 無し）は確かめた扱いにしない。どんな例外も `unconfirmed` にして `reread_error` に入れる。作成は、応答に作成された id が無ければ読み直せないので `unconfirmed`。
+3. 読み直す。中身の `id` が対象と一致しないもの（`null`・別の id・id 無し）は確かめた扱いにしない。どんな例外も `unconfirmed` にして `reread_error` に入れる。対象のカテゴリが無い、照合に要る欄が無い（`require_fields`）、金額が int64 の整数でない（`require_amount`）も同じ（欄があって `null` なら値として照合する）。支払先名は、取引の作成・修正だけ大文字・小文字を無視する（`same_payee_name`）。取引の作成・修正・削除の `warning` には `since_date` を入れる（`since_date_hint`）。作成は、応答に作成された id が無ければ読み直せないので `unconfirmed`。
 4. `result` の行（`status`、`discrepancies`、`send_error`、`reread_error`、`actual`）を書く。書けなくても結果を返し、`log_error` に載せる。
+
+取り消しやプロセスの停止（`Exception` でない中断）では結果を返せず、`result` の行も残らない。`before_send` の行があるカテゴリは送った（結果は未確認）、`planned_category_ids` にあって行が無いカテゴリは送っていない。
 
 戻り値の共通の項目: `applied` = `confirmed` =（`status == "confirmed"`）、`status`、`discrepancies`、`attempt_id`、`send_error`、`reread_error`、confirmed でなければ `warning`。`apply_budget_changes` は `changes` の1件ごとにも `applied` / `status` / `discrepancies` / `send_error` / `reread_error` を持ち、全体の `status` は `unconfirmed` → `mismatch` → `send_failed` → `not_sent` → `confirmed` の順で最初に当てはまるもの。
 
@@ -242,7 +244,7 @@ preview_assignments / preview_targets ──▶ 確認トークン ──(ユー
 | API応答 | 変換後メッセージ（人間向け） |
 |---|---|
 | 401 | 「YNAB APIトークンが無効か期限切れです。`YNAB_API_TOKEN` を確認してください。」 |
-| 429 | 「YNAB APIのレート制限（200/時）に達しました。しばらく待って再試行してください。」 |
+| 429 | 「YNAB APIのレート制限（200/時）に達しました。しばらく時間を置く必要があります。」（書き込みの再試行を勧める文にしない。適用の `warning` にも入るため） |
 | 400 | 「YNAB APIが変更を受け付けませんでした: <APIの detail>」（書き込みの検証エラー） |
 | 404 | 「指定した budget_id / リソースが見つかりません。」 |
 | その他 | ステータスコードと概要を含む汎用メッセージ |

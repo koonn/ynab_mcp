@@ -16,7 +16,15 @@ from typing import Literal
 from mcp.server.fastmcp import Context
 
 from . import create_plans, edit_plans, writes
-from .apply_flow import Attempt, Unverifiable, apply_once, require_entity
+from .apply_flow import (
+    Attempt,
+    Unverifiable,
+    apply_once,
+    require_amount,
+    require_entity,
+    require_fields,
+    since_date_hint,
+)
 from .client import YnabNotFoundError
 from .config import load_settings
 from .server import mcp
@@ -241,12 +249,37 @@ async def _apply_update(ctx: Context, token: str, scheduled: bool) -> dict:
     }
     update = client.update_scheduled_transaction if scheduled else client.update_transaction
 
+    extra = {"applied_payee_name": None}
+    new_date = next((c["after"] for c in plan["changes"] if c["field"] == "date"), None)
+    if scheduled:
+        extra.update(date_first=None, date_next=None)
+
     async def check(_response, found):
         found["actual"] = actual = await find(budget_id, item["id"])
         if actual is None:
             raise Unverifiable("書き込み後の読み直しで対象が見つからない。")
         require_entity(actual, item["id"])
-        return edit_plans.find_edit_discrepancies(plan["expected"], actual, scheduled)
+        fields = [*plan["expected"], "payee_name", "transfer_account_id", "deleted"]
+        if scheduled:
+            fields.append("date_first")
+        require_fields(actual, fields)
+        require_amount(actual, "amount")
+        extra["applied_payee_name"] = actual["payee_name"]
+        if scheduled:
+            extra.update(date_first=actual["date_first"], date_next=actual["date_next"])
+        found_diff = edit_plans.find_edit_discrepancies(plan["expected"], actual, scheduled)
+        # 初回日だけが指定日になった場合は、次回の予定に反映されたとは言えないが、違うとも言えない
+        if (
+            scheduled
+            and new_date is not None
+            and [d["field"] for d in found_diff] == ["date_next"]
+            and actual["date_first"] == new_date
+        ):
+            raise Unverifiable(
+                f"date_first は指定日だが、次回日が違う(指定日 {new_date}、"
+                f"date_first {actual['date_first']}、date_next {actual['date_next']})。"
+            )
+        return found_diff
 
     result = {
         "kind": kind,
@@ -259,6 +292,9 @@ async def _apply_update(ctx: Context, token: str, scheduled: bool) -> dict:
         Attempt(settings.write_log_path, log_base),
         lambda: update(budget_id, item["id"], plan["body"]),
         check,
+        extra,
+        # 日付を変える場合は、変更前後の早いほうから
+        hint="" if scheduled else since_date_hint(item["date"], plan["body"]["date"]),
     )
     return {**result, **outcome}
 
@@ -380,7 +416,13 @@ async def apply_delete_transaction(ctx: Context, confirmation_token: str) -> dic
             return []
         return [{"field": "deleted", "requested": True, "actual": False}]
 
-    outcome = await apply_once(Attempt(settings.write_log_path, log_base), send, check, extra)
+    outcome = await apply_once(
+        Attempt(settings.write_log_path, log_base),
+        send,
+        check,
+        extra,
+        hint=since_date_hint(item["date"]),
+    )
     gone = outcome["confirmed"]
     return {
         "kind": "transaction_delete",
@@ -462,6 +504,7 @@ async def apply_rename_payee(ctx: Context, confirmation_token: str) -> dict:
         found["actual"] = actual = edit_plans.find_payee(payees, item["id"])
         if actual is None:
             raise Unverifiable("書き込み後の読み直しで支払先が見つからない。")
+        require_fields(actual, ["name", "hidden", "deleted"])
         return edit_plans.find_payee_discrepancies(plan, actual)
 
     outcome = await apply_once(

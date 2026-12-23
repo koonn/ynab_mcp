@@ -16,7 +16,15 @@ from typing import Literal
 from mcp.server.fastmcp import Context
 
 from . import create_plans, writes
-from .apply_flow import Attempt, Unverifiable, apply_once, require_entity
+from .apply_flow import (
+    Attempt,
+    Unverifiable,
+    apply_once,
+    require_amount,
+    require_entity,
+    require_fields,
+    since_date_hint,
+)
 from .client import YnabClient
 from .config import load_settings
 from .server import mcp
@@ -208,7 +216,7 @@ async def _apply(ctx: Context, token: str, kind: str, scheduled: bool) -> dict:
     create = client.create_scheduled_transaction if scheduled else client.create_transaction
     body = (create_plans.scheduled_body if scheduled else create_plans.transaction_body)(item)
     get = client.get_scheduled_transaction if scheduled else client.get_transaction
-    extra = {"created_id": None}
+    extra = {"created_id": None, "applied_payee_name": None}
     requested_view = _view(item)
 
     async def check(response, found):
@@ -221,10 +229,17 @@ async def _apply(ctx: Context, token: str, kind: str, scheduled: bool) -> dict:
         extra["created_id"] = created_id
         found["actual"] = actual = await get(budget_id, created_id)
         require_entity(actual, created_id)
+        require_fields(actual, create_plans.compared_fields(scheduled))
+        require_amount(actual, "amount")
+        extra["applied_payee_name"] = actual["payee_name"]
         return create_plans.find_discrepancies(item, actual, scheduled)
 
     outcome = await apply_once(
-        Attempt(settings.write_log_path, log_base), lambda: create(budget_id, body), check, extra
+        Attempt(settings.write_log_path, log_base),
+        lambda: create(budget_id, body),
+        check,
+        extra,
+        hint="" if scheduled else since_date_hint(item["date"]),
     )
     return {
         "kind": kind,

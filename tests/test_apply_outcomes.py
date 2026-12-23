@@ -351,7 +351,7 @@ def test_unknown_send_outcome_returns_a_result_and_is_not_resent(name, log_path,
     assert h.log()[-1]["stage"] == "result"
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 429])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 422, 429])
 @pytest.mark.parametrize("name", ALL)
 def test_rejection_is_send_failed(name, log_path, status):
     h = Harness(name, log_path)
@@ -477,8 +477,8 @@ def test_target_frequency_and_clear_are_checked(log_path, request_, goal):
     assert h.apply()["status"] == "confirmed"
 
 
-def test_scheduled_date_equal_to_date_first_must_move_date_next(log_path):
-    """変更前から date_first と一致する日付は、date_first の一致では確かめられない。"""
+def test_scheduled_date_matching_only_date_first_is_unconfirmed(log_path):
+    """date_first だけが指定日と一致しても、確認済みにしない。"""
     h = Harness("scheduled_update", log_path)
     h.ynab.scheduled["s1"].update(date_first="2026-12-20", date_next="2026-12-25")
     h.flow = Flow(
@@ -490,4 +490,404 @@ def test_scheduled_date_equal_to_date_first_must_move_date_next(log_path):
         }
     )
     h.send = "ignored"
+    result = h.apply()
+    assert_not_applied(result, "unconfirmed")
+    assert (result["date_first"], result["date_next"]) == ("2026-12-20", "2026-12-25")
+
+
+# --- 支払先名の大文字・小文字(YNAB API v1.92: 取引の作成・更新は区別せず既存の支払先を使う)
+
+
+def _payee(h, name):
+    """書いた後の実体の支払先名を、YNAB が付けた名前にする。"""
+    if h.flow.create:
+        h.ynab.mutate = {"payee_name": name}
+        return
+    original = h.ynab.handler
+
+    def renamed(request):
+        response = original(request)
+        if request.method == "PUT":
+            h.ynab.transactions["t1"]["payee_name"] = name
+            h.ynab.scheduled["s1"]["payee_name"] = name
+        return response
+
+    h.ynab.handler = renamed
+
+
+def _preview_with_payee(h, preview):
+    h.flow = Flow(**{**vars(h.flow), "preview": preview})
+
+
+@pytest.mark.parametrize(
+    "name,preview",
+    [
+        (
+            "transaction_create",
+            lambda c: preview_create_transaction(
+                c, **_create_args(date="2026-12-01", payee_name="starbucks")
+            ),
+        ),
+        (
+            "transaction_update",
+            lambda c: preview_update_transaction(c, "t1", payee="starbucks", budget_id="b1"),
+        ),
+    ],
+)
+def test_payee_case_only_difference_is_confirmed_and_shown(name, preview, log_path):
+    h = Harness(name, log_path)
+    _payee(h, "Starbucks")
+    _preview_with_payee(h, preview)
+    result = h.apply()
+
+    assert (result["applied"], result["status"]) == (True, "confirmed")
+    assert result["applied_payee_name"] == "Starbucks"
+    assert h.log()[-1]["applied_payee_name"] == "Starbucks"
+
+
+@pytest.mark.parametrize("name", ["transaction_create", "transaction_update"])
+@pytest.mark.parametrize("applied_name", ["Ｓｔａｒｂｕｃｋｓ", "Starbucks Coffee", None])
+def test_payee_other_differences_are_mismatch(name, applied_name, log_path):
+    h = Harness(name, log_path)
+    _payee(h, applied_name)
+    if name == "transaction_create":
+        preview = lambda c: preview_create_transaction(  # noqa: E731
+            c, **_create_args(date="2026-12-01", payee_name="starbucks")
+        )
+    else:
+        preview = lambda c: preview_update_transaction(c, "t1", payee="starbucks", budget_id="b1")  # noqa: E731
+    _preview_with_payee(h, preview)
+
     assert_not_applied(h.apply(), "mismatch")
+
+
+def test_scheduled_create_payee_case_stays_strict(log_path):
+    h = Harness("scheduled_create", log_path)
+    h.ynab.mutate = {"payee_name": "テスト商店".upper() + "x"}
+    assert_not_applied(h.apply(), "mismatch")
+    h = Harness("scheduled_create", log_path)
+    h.flow = Flow(
+        **{
+            **vars(h.flow),
+            "preview": lambda c: preview_create_scheduled_transaction(
+                c,
+                **_create_args(date="2026-12-25", frequency="monthly", payee_name="starbucks"),
+            ),
+        }
+    )
+    h.ynab.mutate = {"payee_name": "Starbucks"}
+    assert_not_applied(h.apply(), "mismatch")
+
+
+def test_payee_rename_stays_case_sensitive(log_path):
+    h = Harness("payee_rename", log_path)
+    h.flow = Flow(
+        **{
+            **vars(h.flow),
+            "preview": lambda c: preview_rename_payee(c, "p2", "Shop", budget_id="b1"),
+        }
+    )
+    h.ynab.mutate = {"name": "shop"}
+    assert_not_applied(h.apply(), "mismatch")
+
+
+# --- 金額 0 による目標の解除(YNAB API v1.90)
+
+
+def _target_flow(h, request_, after):
+    """rent の目標を request_ で変え、YNAB が after にする流れ。"""
+    h.flow = Flow(
+        **{
+            **vars(h.flow),
+            "preview": lambda c: preview_targets(
+                c, changes=[{"category_id": "rent", **request_}], budget_id="b1"
+            ),
+        }
+    )
+    original = h.ynab.handler
+
+    def ynab_like(request):
+        response = original(request)
+        if request.method == "PATCH":
+            h.ynab.categories["rent"].update(after)
+        return response
+
+    h.ynab.handler = ynab_like
+
+
+REMOVED = {"goal_type": None, "goal_target": None}
+
+
+@pytest.mark.parametrize(
+    "group,before_type,after,status",
+    [
+        ("暮らし", "NEED", REMOVED, "confirmed"),
+        ("暮らし", "TBD", REMOVED, "confirmed"),
+        ("暮らし", "NEED", {"goal_type": "NEED", "goal_target": 0}, "mismatch"),
+        ("Credit Card Payments", "MF", REMOVED, "confirmed"),
+        ("Credit Card Payments", "TBD", {"goal_type": "TBD", "goal_target": 0}, "confirmed"),
+        ("Credit Card Payments", "TBD", REMOVED, "mismatch"),
+    ],
+)
+def test_zero_target_removes_except_credit_card_pay_off(
+    log_path, group, before_type, after, status
+):
+    h = Harness("targets", log_path)
+    h.ynab.categories["rent"]["goal_type"] = before_type
+    original = h.ynab.handler
+
+    def grouped(request):
+        response = original(request)
+        if request.method == "GET" and request.url.path.endswith("/categories"):
+            data = json.loads(response.content)["data"]
+            data["category_groups"][0]["name"] = group
+            return httpx.Response(200, json={"data": data})
+        return response
+
+    h.ynab.handler = grouped
+    _target_flow(h, {"goal_target": 0}, after)
+
+    assert h.apply()["status"] == status
+
+
+@pytest.mark.parametrize("cadence,status", [(13, "confirmed"), (1, "mismatch")])
+def test_yearly_target_is_checked_as_cadence_13(log_path, cadence, status):
+    h = Harness("targets", log_path)
+    request_ = {"goal_target": 1000, "goal_frequency": "yearly", "goal_target_date": "2027-01-01"}
+    after = {"goal_type": "NEED", "goal_target": 1_000_000, "goal_cadence": cadence}
+    after |= {"goal_cadence_frequency": 1, "goal_target_date": "2027-01-01"}
+    _target_flow(h, request_, after)
+
+    assert h.apply()["status"] == status
+
+
+# --- 予定取引の次回日
+
+
+def _scheduled_flow(h, after, **changes):
+    h.flow = Flow(
+        **{
+            **vars(h.flow),
+            "preview": lambda c: preview_update_scheduled_transaction(
+                c, "s1", budget_id="b1", **changes
+            ),
+        }
+    )
+    original = h.ynab.handler
+
+    def ynab_like(request):
+        response = original(request)
+        if request.method == "PUT":
+            h.ynab.scheduled["s1"].update(after)
+        return response
+
+    h.ynab.handler = ynab_like
+
+
+@pytest.mark.parametrize(
+    "after,status",
+    [
+        ({"date_first": "2027-01-10", "date_next": "2027-01-10"}, "confirmed"),
+        ({"date_first": "2026-12-25", "date_next": "2027-01-10"}, "confirmed"),
+        ({"date_first": "2027-01-10", "date_next": "2026-12-25"}, "unconfirmed"),
+        ({"date_first": "2027-01-10", "date_next": "2027-02-10"}, "unconfirmed"),
+        ({"date_first": "2026-12-25", "date_next": "2026-12-25"}, "mismatch"),
+        ({"date_first": "2027-01-10", "date_next": "2026-12-25", "amount": -1}, "mismatch"),
+    ],
+)
+def test_scheduled_date_is_confirmed_only_by_date_next(log_path, after, status):
+    h = Harness("scheduled_update", log_path)
+    _scheduled_flow(h, after, date="2027-01-10")
+    result = h.apply()
+
+    assert result["status"] == status
+    assert (result["date_first"], result["date_next"]) == (after["date_first"], after["date_next"])
+    if status == "unconfirmed":
+        assert after["date_first"] in result["warning"] and after["date_next"] in result["warning"]
+
+
+def test_scheduled_edit_without_date_checks_date_next_did_not_move(log_path):
+    h = Harness("scheduled_update", log_path)
+    _scheduled_flow(h, {"date_next": "2027-01-25"}, memo="新しいメモ")
+    result = h.apply()
+
+    assert_not_applied(result, "mismatch")
+    assert [d["field"] for d in result["discrepancies"]] == ["date_next"]
+
+
+# --- 欄の欠落・対象の欠落・int64 の範囲外は未確認
+
+
+def _reread_edit(h, edit):
+    """送った後の読み直しの data を edit で書き換える。"""
+    original = h.ynab.handler
+
+    def odd(request):
+        response = original(request)
+        if h.sent and request.method == "GET" and request.url.path.endswith(h.flow.read):
+            data = json.loads(response.content)["data"]
+            edit(data[h.flow.key])
+            return httpx.Response(200, content=json.dumps({"data": data}))
+        return response
+
+    h.ynab.handler = odd
+
+
+def _category(value, cid):
+    """月の詳細かカテゴリ一覧から、カテゴリを1つ取り出して (一覧, 中身) を返す。"""
+    rows = value["categories"] if isinstance(value, dict) else value[0]["categories"]
+    return rows, next(c for c in rows if c["id"] == cid)
+
+
+@pytest.mark.parametrize("name", ["assignments", "targets"])
+def test_missing_category_says_why(name, log_path):
+    h = Harness(name, log_path)
+
+    def drop(value):
+        rows, category = _category(value, "fun")
+        rows.remove(category)
+
+    _reread_edit(h, drop)
+    result = h.apply()
+
+    assert_not_applied(result, "unconfirmed")
+    assert [c["status"] for c in result["changes"]] == ["confirmed", "unconfirmed"]
+    assert "このカテゴリが無い" in result["changes"][1]["reread_error"]
+    assert "娯楽" in result["reread_error"] and "このカテゴリが無い" in result["warning"]
+    assert "このカテゴリが無い" in h.log()[-1]["reread_error"]
+
+
+@pytest.mark.parametrize("name,key", [("assignments", "budgeted"), ("targets", "goal_target")])
+@pytest.mark.parametrize("value", ["missing", 2**63, 10**400, "1", 1.5, True])
+def test_category_amount_missing_or_not_int64_is_unconfirmed(name, key, value, log_path):
+    h = Harness(name, log_path)
+
+    def edit(data):
+        _, category = _category(data, "fun")
+        if value == "missing":
+            del category[key]
+        else:
+            category[key] = value
+
+    _reread_edit(h, edit)
+    result = h.apply()
+
+    assert_not_applied(result, "unconfirmed")
+    assert key in result["changes"][1]["reread_error"]
+
+
+def test_category_goal_target_null_is_compared(log_path):
+    """欄があって値が null なら、値として照合する。"""
+    h = Harness("targets", log_path)
+
+    def edit(data):
+        _category(data, "fun")[1]["goal_target"] = None
+
+    _reread_edit(h, edit)
+    assert_not_applied(h.apply(), "mismatch")
+
+
+@pytest.mark.parametrize("value", ["missing", 10**400])
+def test_ready_to_assign_missing_or_not_int64_is_unconfirmed(value, log_path):
+    h = Harness("assignments", log_path)
+
+    def edit(month):
+        if value == "missing":
+            del month["to_be_budgeted"]
+        else:
+            month["to_be_budgeted"] = value
+
+    _reread_edit(h, edit)
+    result = h.apply()
+
+    assert_not_applied(result, "unconfirmed")
+    assert result["ready_to_assign"]["now"] is None
+    assert "to_be_budgeted" in result["reread_error"]
+
+
+def test_reread_of_another_month_is_unconfirmed(log_path):
+    h = Harness("assignments", log_path)
+    _reread_edit(h, lambda month: month.update(month="2026-11-01"))
+    assert_not_applied(h.apply(), "unconfirmed")
+
+
+@pytest.mark.parametrize(
+    "name,key",
+    [
+        ("transaction_update", "memo"),
+        ("transaction_update", "amount"),
+        ("scheduled_update", "date_next"),
+        ("transaction_create", "category_id"),
+        ("scheduled_create", "frequency"),
+        ("payee_rename", "hidden"),
+    ],
+)
+def test_reread_without_a_compared_field_is_unconfirmed(name, key, log_path):
+    h = Harness(name, log_path)
+
+    def drop(value):
+        for entity in value if isinstance(value, list) else [value]:
+            entity.pop(key, None)
+
+    _reread_edit(h, drop)
+    result = h.apply()
+
+    assert_not_applied(result, "unconfirmed")
+    assert key in result["reread_error"]
+
+
+@pytest.mark.parametrize("name", ["transaction_update", "transaction_create"])
+def test_transaction_amount_out_of_int64_is_unconfirmed(name, log_path):
+    h = Harness(name, log_path)
+    _reread_edit(h, lambda entity: entity.update(amount=10**400))
+    assert_not_applied(h.apply(), "unconfirmed")
+
+
+# --- 警告の文
+
+
+@pytest.mark.parametrize(
+    "name,since",
+    [
+        ("transaction_create", "2026-12-01"),
+        ("transaction_update", "2026-12-01"),
+        ("transaction_delete", "2026-12-01"),
+    ],
+)
+def test_warning_tells_the_since_date(name, since, log_path):
+    h = Harness(name, log_path)
+    h.send = "timeout"
+    h.send_applies = False
+    assert f"since_date={since}" in h.apply()["warning"]
+
+
+def test_warning_since_date_covers_an_earlier_new_date(log_path):
+    h = Harness("transaction_update", log_path)
+    h.flow = Flow(
+        **{
+            **vars(h.flow),
+            "preview": lambda c: preview_update_transaction(
+                c, "t1", date="2024-03-05", budget_id="b1"
+            ),
+        }
+    )
+    h.send = "timeout"
+    h.send_applies = False
+    assert "since_date=2024-03-05" in h.apply()["warning"]
+
+
+@pytest.mark.parametrize("name", ALL)
+def test_rate_limited_reread_does_not_invite_a_retry(name, log_path):
+    h = Harness(name, log_path)
+    original = h.ynab.handler
+
+    def limited(request):
+        if h.sent and request.method == "GET":
+            return httpx.Response(429, json={"error": {"detail": "x"}})
+        return original(request)
+
+    h.ynab.handler = limited
+    result = h.apply()
+
+    assert_not_applied(result, "unconfirmed")
+    assert "再試行" not in result["warning"]

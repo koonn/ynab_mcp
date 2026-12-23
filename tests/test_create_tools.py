@@ -93,7 +93,9 @@ class FakeYnab:
         else:
             return httpx.Response(404, json={"error": {"detail": "not found"}})
         new_id = f"{prefix}{len(store) + 1}"
-        entity = {"id": new_id, "deleted": False, "transfer_account_id": None, **data}
+        # 本物と同じく、送らなかった欄も null で返す
+        empty = {"category_id": None, "memo": None, "flag_color": None}
+        entity = {"id": new_id, "deleted": False, "transfer_account_id": None, **empty, **data}
         if key == "scheduled_transaction":
             entity.update(date_first=data["date"], date_next=data["date"])
         entity.update(self.mutate)
