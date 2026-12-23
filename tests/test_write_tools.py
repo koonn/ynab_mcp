@@ -622,11 +622,50 @@ class TestApplyDeleteScheduled:
         result = apply_delete(ctx)
 
         assert result["status"] == "unconfirmed"
-        assert "\\ud800" in json.dumps(result)
+        if where == "delete_response":
+            assert result["response_deleted"] is None and result["response_note"]
+        else:
+            assert "\\ud800" in result["reread_error"]
         json.dumps(result, ensure_ascii=False).encode("utf-8")
         assert ynab.deletes == ["s1"]
         assert "log_error" not in result
         assert read_log(env)[-1]["stage"] == "result"
+
+    @pytest.mark.parametrize(
+        "response_body",
+        [
+            b'{"deleted": ' + b"[" * 5000 + b"]" * 5000 + b"}",
+            b'{"deleted": "true"}',
+            b'{"deleted": 1}',
+            b"{}",
+            b"null",
+            b"[]",
+        ],
+        ids=["deep", "string", "number", "missing", "null", "list"],
+    )
+    def test_delete_response_that_is_not_boolean(self, ctx, ynab, env, response_body):
+        ynab.ignore_delete = True
+        original = ynab.handler
+
+        def odd(request):
+            response = original(request)
+            if request.method != "DELETE":
+                return response
+            body = b'{"data": {"scheduled_transaction": ' + response_body + b"}}"
+            return httpx.Response(200, content=body)
+
+        client = YnabClient(load_settings(), transport=httpx.MockTransport(odd))
+        ctx.request_context.lifespan_context.client = client
+        result = apply_delete(ctx)
+
+        assert_unconfirmed(result, "still_present")
+        assert result["response_deleted"] is None
+        assert result["response_note"] and result["send_error"] is None
+        json.dumps(result)
+        assert ynab.deletes == ["s1"]
+        after = read_log(env)[-1]
+        assert (after["stage"], after["response_deleted"]) == ("result", None)
+        assert after["response_note"] == result["response_note"]
 
     def test_result_line_encoding_failure_returns_log_error(self, ctx, ynab, monkeypatch):
         def fail_result_line(path, record):

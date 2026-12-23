@@ -391,9 +391,10 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
     ユーザーがプレビュー内容に明示的に同意したときだけ呼ぶこと。削除は元に戻せない。
     トークンは1回限り・10分で失効。割り当て・目標用のトークン(apply_budget_changes 用)は使えない。
     直前にキャッシュを使わず読み直し、プレビュー時から1項目でも変わっていたら何も消さずに止める。
-    削除は1回だけ送り、自動で再送しない。送った後に対象を1件読み直し、404 か deleted=true の
-    ときだけ applied=true・status="confirmed" を返す(削除の応答の deleted は response_deleted に
-    入れるだけで、消えた証拠にしない)。それ以外は applied=false・status="unconfirmed" で、
+    削除は1回だけ送り、自動で再送しない。送った後に対象を1件読み直し、404 か、id が対象と一致して
+    deleted=true のときだけ applied=true・status="confirmed" を返す(削除の応答の deleted は、
+    真偽値なら response_deleted に入れるだけで、消えた証拠にしない)。
+    それ以外は applied=false・status="unconfirmed" で、
     unconfirmed_reason は still_present(まだ残っている)か reread_failed(読み直せなかった)。
     unconfirmed は「失敗したのでもう一度消す」ではない。再送せず、YNAB の画面か読み直しで確かめる。
     消す前の全項目は送る直前に、結果は読み直しの後に、変更記録に残す(2行は attempt_id で対にする)。
@@ -411,6 +412,8 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
     if drift:
         raise _drift_error(drift)
 
+    # 戻り値に入れる対象の表示は送る前に作る(送った後に失敗しうる処理を減らす)
+    view = _utf8_safe(_scheduled_view(item))
     log_base = {
         "kind": "scheduled_transaction_delete",
         "budget_id": budget_id,
@@ -431,10 +434,15 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
     )
 
     # DELETE は1回だけ送る。送った後はどんな失敗でも例外にせず「未確認」として返し、記録する。
-    response_deleted = send_error = reread_error = None
+    response_deleted = response_note = send_error = reread_error = None
     try:
         response = await client.delete_scheduled_transaction(budget_id, item["id"])
-        response_deleted = response.get("deleted")
+        # 外から来た値はそのまま持ち回らない。真偽値のときだけ使う
+        value = response.get("deleted") if isinstance(response, dict) else None
+        if isinstance(value, bool):
+            response_deleted = value
+        else:
+            response_note = "DELETE の応答の deleted を真偽値として読み取れない"
     except Exception as e:
         send_error = f"{type(e).__name__}: {e}"
 
@@ -461,6 +469,7 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
             "status": "confirmed" if gone else "unconfirmed",
             "unconfirmed_reason": reason,
             "response_deleted": response_deleted,
+            "response_note": response_note,
             "send_error": send_error,
             "reread_error": reread_error,
         }
@@ -480,7 +489,7 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
         "budget_id": budget_id,
         "attempt_id": log_base["attempt_id"],
         **outcome,
-        "deleted" if gone else "target": _scheduled_view(item),
+        "deleted" if gone else "target": view,
     }
     if not gone:
         found = (
@@ -490,8 +499,8 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
         )
         result["warning"] = f"削除は未確認。{found}{DELETE_UNCONFIRMED_NOTE}"
     if log_error:
-        result["log_error"] = log_error
-    return _utf8_safe(result)
+        result["log_error"] = _utf8_safe(log_error)
+    return result
 
 
 def _try_log(path, record: dict) -> str | None:
