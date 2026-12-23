@@ -421,7 +421,7 @@ class TestApplyUpdateTransaction:
         assert result["discrepancies"] == [
             {"field": "amount", "requested": -1_200_000, "actual": -7_000}
         ]
-        assert "確認できていない" in result["warning"]
+        assert "送り直さず" in result["warning"]
         log = read_log(env)[-1]
         assert log["kind"] == "transaction_update" and log["status"] == "mismatch"
         assert log["discrepancies"] and log["actual"]["amount"] == -7_000
@@ -434,13 +434,13 @@ class TestApplyUpdateTransaction:
         result = run(apply_update_transaction(ctx, token))
         assert result["status"] == "unconfirmed" and result["confirmed"] is False
         assert read_log(env)[-1]["status"] == "unconfirmed"
-        assert read_log(env)[-1]["problem"]
+        assert read_log(env)[-1]["reread_error"]
 
     def test_send_failure_logged_not_retried(self, ctx, ynab, env):
         token = pu(ctx, memo="新メモ")["confirmation_token"]
-        ynab.status = 500
-        with pytest.raises(YnabApiError, match="確認できていません"):
-            run(apply_update_transaction(ctx, token))
+        ynab.status = 400
+        result = run(apply_update_transaction(ctx, token))
+        assert (result["applied"], result["status"]) == (False, "send_failed")
         assert sum(1 for r in ynab.writes() if r[0] == "PUT") == 1
         assert read_log(env)[-1]["status"] == "send_failed"
 

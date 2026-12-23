@@ -224,6 +224,33 @@ def target_snapshot(category_groups: list[dict], category_ids: list[str]) -> dic
     }
 
 
+# goal_frequency は、読み直しでは goal_cadence の値で返る
+GOAL_CADENCES = {"monthly": 1, "weekly": 2, "yearly": 13}
+
+
+def target_discrepancies(body: dict, category: dict) -> list[dict]:
+    """送った目標の変更(body)と、読み直したカテゴリの食い違いを返す(空なら一致)。"""
+    if body == {"goal_target": None}:  # 目標を外す
+        expected = {"goal_type": None, "goal_target": None}
+    else:
+        expected = {k: v for k, v in body.items() if k != "goal_frequency"}
+        if "goal_frequency" in body:
+            expected["goal_type"] = "NEED"
+            expected["goal_cadence"] = GOAL_CADENCES[body["goal_frequency"]]
+            expected["goal_cadence_frequency"] = 1
+    missing = object()
+    found = []
+    for key, value in expected.items():
+        actual = category.get(key, missing)
+        # 外した後の goal_target は 0 で返っても外れたとみなす
+        cleared = key == "goal_target" and value is None and actual == 0
+        if actual != value and not cleared:
+            found.append(
+                {"field": key, "requested": value, "actual": None if actual is missing else actual}
+            )
+    return found
+
+
 # --- 予定取引の削除 ---------------------------------------------------------------
 
 

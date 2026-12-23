@@ -252,7 +252,7 @@ class TestApplyAssignments:
         ]
         assert result["ready_to_assign"]["now_milliunits"] == 50_000_000
 
-        log = read_log(env)
+        log = [r for r in read_log(env) if r["stage"] == "result"]
         assert [(r["category_id"], r["before_milliunits"], r["after_milliunits"]) for r in log] == [
             ("food", 30_000_000, 25_000_000),
             ("fun", 10_000_000, 15_000_000),
@@ -300,9 +300,17 @@ class TestApplyAssignments:
     def test_partial_failure_reports_and_logs_only_what_was_applied(self, ctx, ynab, env):
         token = preview_move(ctx)["confirmation_token"]
         ynab.fail_patch_for = "fun"
-        with pytest.raises(YnabApiError, match=r"途中で失敗.*invalid budgeted.*食費"):
-            run(apply_budget_changes(ctx, confirmation_token=token))
-        assert [r["category_id"] for r in read_log(env)] == ["food"]
+        result = run(apply_budget_changes(ctx, confirmation_token=token))
+
+        assert (result["applied"], result["status"]) == (False, "send_failed")
+        assert [c["status"] for c in result["changes"]] == ["confirmed", "send_failed"]
+        assert "invalid budgeted" in result["send_error"] and "食費" in result["warning"]
+        assert [
+            (r["category_id"], r["status"]) for r in read_log(env) if r["stage"] == "result"
+        ] == [
+            ("food", "confirmed"),
+            ("fun", "send_failed"),
+        ]
 
 
 class TestTargets:
@@ -318,7 +326,8 @@ class TestTargets:
         result = run(apply_budget_changes(ctx, confirmation_token=preview["confirmation_token"]))
         assert ynab.patches == [("/budgets/b1/categories/rent", {"goal_target": 85_000_000})]
         assert result["changes"][0]["now"]["goal_target"] == 85000
-        [record] = read_log(env)
+        before, record = read_log(env)
+        assert before["stage"] == "before_send"
         assert record["kind"] == "target"
         assert record["before"]["goal_target"] == 80_000_000
         assert record["after"] == {"goal_target": 85_000_000}

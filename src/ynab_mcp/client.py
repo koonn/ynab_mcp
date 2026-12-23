@@ -6,6 +6,8 @@ from .cache import TTLCache
 from .config import Settings
 
 YNAB_BASE_URL = "https://api.ynab.com/v1"
+# この応答なら要求は処理されていない。408・5xx などは反映されたかどうか分からないので含めない
+REJECTED_STATUSES = frozenset({400, 401, 403, 404, 409, 422, 429})
 
 
 WRITE_DISABLED_MESSAGE = (
@@ -16,7 +18,14 @@ WRITE_DISABLED_MESSAGE = (
 
 
 class YnabApiError(Exception):
-    """人間向けメッセージに変換済みのYNAB APIエラー。"""
+    """人間向けメッセージに変換済みのYNAB APIエラー。
+
+    rejected は、サーバーが要求を明らかに断った(何も反映していない)とき True。
+    """
+
+    def __init__(self, message: str, rejected: bool = False):
+        super().__init__(message)
+        self.rejected = rejected
 
 
 class YnabNotFoundError(YnabApiError):
@@ -99,7 +108,9 @@ class YnabClient:
             resp = await self._http.request(method, path, **kwargs)
             resp.raise_for_status()
         except httpx.HTTPStatusError as e:
-            raise self._translate_error(e) from e
+            error = self._translate_error(e)
+            error.rejected = e.response.status_code in REJECTED_STATUSES
+            raise error from e
         except httpx.HTTPError as e:
             detail = str(e)
             # ヘッダーの不備などは、例外の文に Authorization の値(鍵)がそのまま入る。

@@ -324,7 +324,8 @@ class TestApplyTransaction:
         assert result["status"] == "confirmed" and result["discrepancies"] == []
         assert result["created_id"] == "t1" and "warning" not in result
 
-        (record,) = read_log(env)
+        before, record = read_log(env)
+        assert before["stage"] == "before_send"
         assert record["kind"] == "transaction_create"
         assert record["status"] == "confirmed" and record["created_id"] == "t1"
         assert record["requested"]["amount"] == -1_200_000
@@ -335,7 +336,7 @@ class TestApplyTransaction:
         ynab.mutate = {"amount": 1_200_000, "category_id": None}
         result = run(apply_create_transaction(ctx, confirmation_token=token))
 
-        assert result["applied"] is True and result["confirmed"] is False
+        assert result["applied"] is False and result["confirmed"] is False
         assert result["status"] == "mismatch"
         fields = {d["field"]: d for d in result["discrepancies"]}
         assert fields["amount"] == {
@@ -345,7 +346,8 @@ class TestApplyTransaction:
         }
         assert "category_id" in fields
         assert "自動で再送しない" in result["warning"]
-        (record,) = read_log(env)
+        before, record = read_log(env)
+        assert before["stage"] == "before_send"
         assert record["status"] == "mismatch"
         assert {d["field"] for d in record["discrepancies"]} == {"amount", "category_id"}
         assert len(ynab.posts) == 1  # 自動で再送していない
@@ -357,8 +359,9 @@ class TestApplyTransaction:
         assert result["confirmed"] is False and result["status"] == "unconfirmed"
         assert result["created_id"] == "t1"
         assert "読み直しに失敗" in result["warning"]
-        (record,) = read_log(env)
-        assert record["status"] == "unconfirmed" and record["problem"]
+        before, record = read_log(env)
+        assert before["stage"] == "before_send"
+        assert record["status"] == "unconfirmed" and record["reread_error"]
         assert len(ynab.posts) == 1
 
     def test_response_without_id_is_unconfirmed(self, ctx, ynab, env):
@@ -367,15 +370,16 @@ class TestApplyTransaction:
         result = run(apply_create_transaction(ctx, confirmation_token=token))
         assert result["confirmed"] is False and result["status"] == "unconfirmed"
         assert result["created_id"] is None
-        assert read_log(env)[0]["status"] == "unconfirmed"
+        assert read_log(env)[-1]["status"] == "unconfirmed"
 
-    def test_send_failure_raises_logs_and_does_not_retry(self, ctx, ynab, env):
+    @pytest.mark.parametrize("code,status", [(400, "send_failed"), (500, "unconfirmed")])
+    def test_send_failure_is_returned_logged_and_not_retried(self, ctx, ynab, env, code, status):
         token = preview_tx(ctx)["confirmation_token"]
-        ynab.post_status = 500
-        with pytest.raises(YnabApiError, match="確認できていません"):
-            run(apply_create_transaction(ctx, confirmation_token=token))
+        ynab.post_status = code
+        result = run(apply_create_transaction(ctx, confirmation_token=token))
+        assert (result["applied"], result["status"]) == (False, status)
         assert len(ynab.posts) == 1
-        assert read_log(env)[0]["status"] == "send_failed"
+        assert read_log(env)[-1]["status"] == status
         # トークンは消費済み: そのまま再送はできない
         with pytest.raises(ChangeRequestError, match="確認トークンが無効"):
             run(apply_create_transaction(ctx, confirmation_token=token))
@@ -454,7 +458,8 @@ class TestApplyTransaction:
         token = preview_tx(ctx)["confirmation_token"]
 
         def boom(path, record):
-            raise OSError("disk full")
+            if record["stage"] == "result":
+                raise OSError("disk full")
 
         monkeypatch.setattr("ynab_mcp.writes.append_log", boom)
         result = run(apply_create_transaction(ctx, confirmation_token=token))
@@ -479,7 +484,8 @@ class TestApplyScheduled:
             "flag_color": "blue",
         }
         assert result["confirmed"] is True and result["created_id"] == "s1"
-        (record,) = read_log(env)
+        before, record = read_log(env)
+        assert before["stage"] == "before_send"
         assert record["kind"] == "scheduled_transaction_create"
         assert record["status"] == "confirmed" and record["requested"]["frequency"] == "monthly"
 
@@ -489,7 +495,7 @@ class TestApplyScheduled:
         result = run(apply_create_scheduled_transaction(ctx, confirmation_token=token))
         assert result["confirmed"] is False and result["status"] == "mismatch"
         assert {d["field"] for d in result["discrepancies"]} == {"frequency", "date"}
-        assert read_log(env)[0]["status"] == "mismatch"
+        assert read_log(env)[-1]["status"] == "mismatch"
 
     def test_income_is_sent_positive(self, ctx, ynab):
         token = preview_sched(ctx, direction="income")["confirmation_token"]

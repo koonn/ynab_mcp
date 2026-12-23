@@ -536,7 +536,9 @@ def plan_scheduled_edit(
     }
     expected = {**_expected_from(state, new), "frequency": body["frequency"]}
     if "date" in new:
-        expected["date"] = new["date"]
+        # 変更前から date_first が同じ日付なら、date_first の一致では反映を確かめられない
+        key = "date_next" if new["date"] == state["date_first"] else "date"
+        expected[key] = new["date"]
     plan = {
         "item": state,
         "after": _after_state(state, changes, "date_next"),

@@ -47,6 +47,7 @@ ynab_mcp/
 │   ├── aggregations.py    # 期間集計・按分ペース計算（純粋関数、テスト対象）
 │   ├── tools.py           # 読み取りToolの実装（client + aggregations を束ねる）
 │   ├── writes.py          # 書き込みの計画・照合・確認トークン・記録（HTTPなしの部品）
+│   ├── apply_flow.py      # 適用の共通部品（送る前の記録・1回だけ送信・読み直し・結果の記録）
 │   ├── write_tools.py     # 書き込みTool（preview_* / apply_budget_changes / 予定取引の削除）
 │   ├── create_plans.py    # 取引・予定取引の作成の純粋な部品（口座・カテゴリの解決、検証、読み直しの照合）
 │   ├── create_tools.py    # 取引・予定取引の作成Tool（preview_create_* / apply_create_*）
@@ -121,7 +122,7 @@ ynab_mcp/
 
 ```
 preview_assignments / preview_targets ──▶ 確認トークン ──(ユーザーが同意)──▶ apply_budget_changes
-   GET(キャッシュを使わない)                  (プロセス内・1回限り・10分)       GET で照合 → PATCH → 記録 → GET で読み直し
+   GET(キャッシュを使わない)                  (プロセス内・1回限り・10分)       GET で照合 → 記録 → PATCH → GET で読み直し → 記録
 ```
 
 - **書き込みの有効化**: `YNAB_ALLOW_WRITE=1` のときだけ動く（`"1"` 以外は無効）。Tool の入口（プレビュー・適用の両方）と、`client.py` の `_patch` の2箇所で確かめる。後者は Tool を経由しない呼び出しへの保険。
@@ -150,8 +151,8 @@ preview_assignments / preview_targets ──▶ 確認トークン ──(ユー
 1. トークンを取り出す（取り出した時点で使用済み。照合で止まった場合も再利用できない）。
 2. 記録ファイルに追記できることを確かめる（記録できないなら書かない）。
 3. キャッシュを使わずに読み直し、プレビュー時の控えと照合する。控えは、割り当てなら対象カテゴリの `budgeted` とその月の `to_be_budgeted`、目標なら対象カテゴリの `goal_*` 7項目。1つでも違えば、何も書かずに「変わった項目」を添えてエラーを返す。
-4. 1件ずつ PATCH し、成功するたびに記録へ1行追記する。途中で失敗したら残りは書かず、適用済みのカテゴリ名を添えてエラーを返す（YNAB API に複数カテゴリをまとめて書くトランザクションは無い）。
-5. キャッシュを使わずに読み直し、反映後の値（割り当てなら `now` と `matches_request`、目標なら `now`）を返す。
+4. 1件ずつ「`before_send` の行を書く → PATCH」を行う。失敗したら残りは送らない（YNAB API に複数カテゴリをまとめて書くトランザクションは無い）。1件目の行が書けなければ例外で止め、2件目以降で書けなければ例外にせず残りを `not_sent` にする。
+5. キャッシュを使わずに1回読み直し、1件ごとに照合して `result` の行を書く（詳しくは 4.9）。割り当ては `budgeted`（月の応答は `month` の一致も見る）、目標は送った項目。`goal_frequency` は読み直しでは `goal_type: NEED` と `goal_cadence`（月 1・週 2・年 13）、`goal_cadence_frequency: 1` で照合し、目標の解除は `goal_type` が `null` で `goal_target` が `null` か 0 なら一致とする（`goal_*` の返り方は実機未確認。違う形で返る場合は `mismatch` になる）。
 
 - Ready to Assign の変化を照合に含めるのは、別の割り当てや収入の取引で変わっていると、プレビューで見せた「Ready to Assign がどうなるか」が嘘になるため。収入が入っただけでも止まるが、プレビューし直せば済む。
 
@@ -163,7 +164,7 @@ preview_assignments / preview_targets ──▶ 確認トークン ──(ユー
 #### 記録ファイル
 
 - 既定 `~/.local/state/ynab-mcp/changes.jsonl`（`YNAB_MCP_WRITE_LOG` で変更可）。リポジトリの外に置く（家計の実データを誤ってコミットしないため）。
-- JSON Lines。1変更1行で、共通の項目は `applied_at`（ローカル時刻・タイムゾーンつき）, `kind`（`assignment` / `target`）, `budget_id`, `month`（目標は `null`）, `category_id`, `category_name`。割り当ては `before_milliunits` / `after_milliunits`、目標は `before`（`goal_*` 7項目）/ `after`（送った項目）。
+- JSON Lines。1回の送信につき `stage: before_send` と `stage: result` の2行（4.9）。共通の項目は `applied_at`（ローカル時刻・タイムゾーンつき）, `attempt_id`, `stage`, `status`, `kind`, `budget_id`。割り当て・目標はさらに `month`（目標は `null`）, `category_id`, `category_name`, `planned_category_ids`。割り当ては `before_milliunits` / `after_milliunits`、目標は `before`（`goal_*` 7項目）/ `after`（送った項目）。1回の `apply_budget_changes` の行は同じ `attempt_id` で、`category_id` で対にする。送らなかったカテゴリは `status: not_sent` の `result` の行だけが残る。
 - 追記のみ。ローテーションはしない（個人利用で1行は数百バイト）。
 
 ### 4.7 予定取引の削除 Tool
@@ -191,10 +192,21 @@ preview_assignments / preview_targets ──▶ 確認トークン ──(ユー
 - **読み取り**: `list_payees(budget_id?, name?)`。出力は `[{id, name, hidden, is_transfer}]`。`name` は NFKC・大文字小文字を無視した部分一致。
 - **preview**（`edit_plans.plan_*`）: 対象と、口座・カテゴリ・支払先の一覧をキャッシュなしで読み、指定した項目だけを解決して「前→後」（`changes`）を作る。送信本体は今の値で埋めた全項目（置き換えで他の項目が消えないように）。出力は `{confirmation_token, expires_in_seconds, kind, budget_id, target_id, changes, before, after, warnings, note}`。金額の `changes` は milliunits と通貨と direction の両方。
 - **控え（snapshot）**: 対象の全項目（`transaction_state` / `scheduled_state`、分割を含む）と、変更後に使う口座・カテゴリ・支払先の名前（口座は閉鎖の有無も）。支払先の改名は、対象の状態と「新しい名前を使っている別の支払先の id」。
-- **apply**: ①トークンを種類つきで取り出す（違う種類は消費せず断る）②記録先へ追記できることを確かめる ③キャッシュなしで読み直して控えと照合（1項目でも違えば何も書かず中止）④PUT/DELETE/PATCH を1回だけ送る（失敗は `send_failed` として記録し、確認できていないことを伝えて投げ直す）⑤キャッシュなしで読み直し、期待値（変えない項目は前の値）と照合 ⑥結果を変更記録に追記し、`confirmed` / `status` / `discrepancies` を返す。読み直せなければ `unconfirmed`。取引の削除は、読み直しが 404 または `deleted: true` なら `confirmed`、まだ有効なら `mismatch`。
-- **予定取引の date**: API 仕様は `date` が `date_first` と `date_next` のどちらに反映されるかを書いていないため、変更した日付の照合はどちらかに一致すれば合格とする（実機未確認）。`date` を指定しないときは今の `date_next` を送る。次の日付が今日以前なら、YNAB が受け付けないので `date` の指定を求めてエラーにする。
+- **apply**: ①トークンを種類つきで取り出す（違う種類は消費せず断る）②記録先へ追記できることを確かめる ③キャッシュなしで読み直して控えと照合（1項目でも違えば何も書かず中止）④`before_send` の行を書いて、PUT/DELETE/PATCH を1回だけ送る ⑤キャッシュなしで読み直し、期待値（変えない項目は前の値）と照合 ⑥`result` の行を書き、結果を返す（4.9）。取引の削除は、読み直しが 404、または `id` が一致して `deleted` が真偽値の `true` なら `confirmed`、`false` なら `mismatch`。
+- **予定取引の date**: API 仕様は `date` が `date_first` と `date_next` のどちらに反映されるかを書いていないため、変更した日付の照合はどちらかに一致すれば合格とする（実機未確認）。ただし新しい日付が変更前の `date_first` と同じときは、`date_next` の一致だけを合格とする。`date` を指定しないときは今の `date_next` を送る。次の日付が今日以前なら、YNAB が受け付けないので `date` の指定を求めてエラーにする。
 - **振替・分割**: 修正は対象外。取引の削除は警告（振替は相手側も消える）つきで可。
 - **書き込みの有効化**は Tool の入口と `client.py` の `_put` / `_delete` / `_patch` の2箇所。どれも成否にかかわらずキャッシュを全部捨てる。
+
+### 4.9 適用の共通の流れ（`apply_flow.py`）
+
+要件は `requirements.ja.md` の 4.8。予定取引の削除（4.7）は先に同じ考え方で実装済みで、流れはそのまま（共有するのは文字の置き換え `utf8_safe` だけ）。
+
+1. `before_send` の行（`status: unconfirmed`、`attempt_id`）を書く。書けなければ例外になり、送らない。
+2. 送る。1回だけ。例外は捕まえて `send_error` にする。`YnabApiError.rejected`（400・401・403・404・409・422・429）なら `send_failed` として読み直さない。それ以外の失敗は反映されたかもしれないので読み直す。
+3. 読み直す。中身の `id` が対象と一致しないもの（`null`・別の id・id 無し）は確かめた扱いにしない。どんな例外も `unconfirmed` にして `reread_error` に入れる。作成は、応答に作成された id が無ければ読み直せないので `unconfirmed`。
+4. `result` の行（`status`、`discrepancies`、`send_error`、`reread_error`、`actual`）を書く。書けなくても結果を返し、`log_error` に載せる。
+
+戻り値の共通の項目: `applied` = `confirmed` =（`status == "confirmed"`）、`status`、`discrepancies`、`attempt_id`、`send_error`、`reread_error`、confirmed でなければ `warning`。`apply_budget_changes` は `changes` の1件ごとにも `applied` / `status` / `discrepancies` / `send_error` / `reread_error` を持ち、全体の `status` は `unconfirmed` → `mismatch` → `send_failed` → `not_sent` → `confirmed` の順で最初に当てはまるもの。
 
 ## 5. 集計ロジック（`aggregations.py`）
 
@@ -272,6 +284,7 @@ preview_assignments / preview_targets ──▶ 確認トークン ──(ユー
 - `tests/test_writes.py` で、書き込みの計画づくり（金額の指定・重複・存在しないカテゴリ・目標の組み合わせ）、照合、確認トークンの失効と使い切りを検証する。
 - `tests/test_write_tools.py` で、`httpx.MockTransport` に偽の YNAB を立て、`YnabClient` ごと通して検証する: プレビューは書かない／適用して読み直す／記録が残る／値や Ready to Assign が変わっていたら書かない／トークンの再利用不可／途中失敗の報告／書き込み無効時はプレビュー・適用・クライアント直呼びのどれもエラー。
 - `tests/test_edit_tools.py` で、同じく `httpx.MockTransport` の偽 YNAB に対し、プレビューが書かない／前→後の差分／指定しない項目が保たれる／振替・分割・未来日付・名前の曖昧さ・予約名の拒否／トークンの1回限り・期限・種類の取り違え（消費しない）／読み直しの食い違い・読めない・消えなかった場合の戻り値と変更記録／送信失敗は再送しない、を検証する。
+- `tests/test_apply_outcomes.py` で、予定取引の削除を除くすべての適用を同じ壊し方にかける: 送信の時間切れ・5xx・読めない応答・断り、直後の中断、読み直しの失敗・`null`・別の id・id 無し、記録の失敗、複数カテゴリの途中失敗。
 - 実際の YNAB への書き込みは自動テストでは行わない。MCP登録は手動確認。
 
 ## 付録: 捨てた選択肢と理由

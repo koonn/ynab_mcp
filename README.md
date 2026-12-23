@@ -69,7 +69,7 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 
 - `preview_assignments(month, changes, budget_id?)` — 指定月の割り当て変更をプレビューする。今の額 → 新しい額、Ready to Assign の変化（見込み）を返し、確認トークンを発行する。**書き込まない**
 - `preview_targets(changes, budget_id?)` — カテゴリの目標変更をプレビューし、確認トークンを発行する。**書き込まない**
-- `apply_budget_changes(confirmation_token)` — トークンの変更を書き込み、読み直した値を返す
+- `apply_budget_changes(confirmation_token)` — トークンの変更を書き込み、読み直して照合する（1件ごとの結果は `changes` の `status`）
 - `preview_delete_scheduled_transaction(scheduled_transaction_id, budget_id?)` — 予定取引1件の削除をプレビューする。消す対象の全項目と確認トークンを返す。**消さない**
 - `apply_delete_scheduled_transaction(confirmation_token)` — プレビューした予定取引を削除し、1件を読み直して消えた（404 か、`id` が一致して `deleted: true`）と確かめられたときだけ `applied: true` を返す。それ以外は `applied: false`・`status: unconfirmed`（`unconfirmed_reason` が `still_present` か `reread_failed`）で、**再送せず** YNAB の画面か読み直しで確かめる。**元に戻せない**。割り当て・目標用のトークンでは使えない（逆も同じ）
 - `preview_create_transaction(account, date, direction, amount, payee_name, category?, memo?, flag_color?, cleared?, approved?, budget_id?)` — 普通の取引（今日以前）の作成をプレビューする。解決済みの内容と確認トークンを返す。**書き込まない**
@@ -96,7 +96,7 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 - **口座・カテゴリ**: ID でも名前でも指定できる（カテゴリは `グループ/カテゴリ` も可）。名前が複数に当たるときはエラーで候補を返す。支払先は `payee_name`（無ければ YNAB 側で新規の支払先になる）
 - **日付**: 取引は今日以前。未来の日付はエラーで「予定取引を使って」と返す。予定取引は今日より後〜5年先で、`frequency` は `never`（1回きり）/`daily`/`weekly`/`everyOtherWeek`/`twiceAMonth`/`every4Weeks`/`monthly`/`everyOtherMonth`/`every3Months`/`every4Months`/`twiceAYear`/`yearly`/`everyOtherYear`
 - **既定値**: 取引は `cleared=uncleared`、`approved=true`。`import_id` は付けない
-- **作成後の確認**: 作成後にキャッシュを使わず読み直して照合し、`confirmed`（true/false）・`status`（`confirmed`/`mismatch`/`unconfirmed`）・`discrepancies`（食い違い）・`created_id` を返す。`confirmed: false` のときは**未確認**。送信に失敗したときも含め、**自動では再送しない**（二重入力の防止）ので、`list_transactions` / `list_scheduled_transactions` で実際の状態を確かめてからやり直す。変更記録にも照合結果（`status`）が残る
+- **作成後の確認**: 作成後にキャッシュを使わず読み直して照合し、下の「適用の結果の読み方」の項目と `created_id` を返す。**自動では再送しない**（二重入力の防止）ので、`applied: false` のときは `list_transactions` / `list_scheduled_transactions` で実際の状態を確かめるまで送り直さない
 - **対象外**: 振替（`transfer_account`）と分割（`subtransactions`）はプレビューでエラーになる。作成済みの取引・予定取引の修正は別の Tool（下の「修正・削除・改名の使い方」）
 
 ### 修正・削除・改名の使い方
@@ -105,8 +105,19 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 - **口座・カテゴリ・支払先**: ID でも名前でも指定できる。名前が複数に当たるときはエラーで候補を返して止まる。支払先が既存に無い名前なら新しい支払先として作られる（プレビューの `warnings` に出る）
 - **日付**: 取引は今日以前（未来はエラー）。予定取引は今日より後〜5年先。次の日付が今日以前の予定取引は、`date` を指定しないと更新できない
 - **対象外**: 振替・分割の取引・予定取引の修正はプレビューでエラー（取引の削除は警告つきで可）。照合済み（reconciled）の取引の `cleared` は変えられない
-- **適用の確認**: 直前にキャッシュを使わず読み直し、対象・変更後に使う口座/カテゴリ/支払先がプレビュー時から変わっていたら何も書かずに止める。書いた後に読み直して頼んだとおりか（変えない項目も含めて）照合し、`confirmed` / `status` / `discrepancies` を返す。確認できなければ未確認と分かる状態で返し、自動で再送しない
+- **適用の確認**: 直前にキャッシュを使わず読み直し、対象・変更後に使う口座/カテゴリ/支払先がプレビュー時から変わっていたら何も書かずに止める。書いた後に読み直して頼んだとおりか（変えない項目も含めて）照合し、下の「適用の結果の読み方」の項目を返す。自動で再送しない
 - **支払先の改名**: 振替の支払先（`Transfer : ...`）は不可。新しい名前が別の支払先と同じ（大文字小文字は区別されない）・YNAB 予約の名前で始まる場合はエラー
+
+### 適用の結果の読み方
+
+`apply_*`（予定取引の削除を含む）は、読み直して頼んだとおりと確かめられたときだけ `applied: true`・`status: confirmed` を返す。それ以外は `applied: false` で、例外にせず次の `status` を返す（予定取引の削除は上の説明のとおり）。
+
+- `mismatch` — 読み直すと頼んだ内容と違う。何が違うかは `discrepancies`
+- `unconfirmed` — 反映されたかどうか確かめられない（読み直せない・読み直しの中身が対象を示さない）。理由は `send_error` / `reread_error`
+- `send_failed` — YNAB が要求を断った（400 など）。反映されていない
+- `not_sent` — `apply_budget_changes` で、前の失敗のため送っていない
+
+`apply_budget_changes` は `changes` の1件ごとにこの `status` を持つ。どの場合も自動で再送しない。**YNAB の画面か読み直しで状態を確かめるまで、送り直さない。**
 
 ## 書き込み
 
@@ -117,8 +128,8 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 1. **有効にしたときだけ動く**。`YNAB_ALLOW_WRITE=1` が無いと、プレビューを含む書き込みToolはエラーを返す
 2. **プレビュー → 適用の2段階**。適用には、プレビューで発行した確認トークン（1回限り・10分で失効）が要る
 3. **古いプレビューで上書きしない**。（取引・予定取引の修正・取引の削除・支払先の改名は、対象の全項目が1つでも変わっていたら何も書かずに止める）プレビュー後に対象カテゴリの額・目標、またはその月の Ready to Assign が変わっていたら、何も書かずに止める（予定取引の削除は、対象の全項目が1つでも変わっていたら消さずに止める）
-4. **適用後に読み直して**、反映された値を返す（作成は頼んだ内容との照合結果も返し、確認できなければ未確認と分かる状態で返す）
-5. **記録を残す**。適用した変更（予定取引の削除は消す前の全項目、作成・修正・取引の削除・改名は頼んだ内容と読み直した実体・照合結果。送信に失敗した場合も `send_failed` として残る。予定取引の削除は、送る直前の `stage: before_send` と読み直し後の `stage: result` の2行で、`status` と `unconfirmed_reason` で結果が分かる。2行は試行ごとの `attempt_id` で対にする。`response_deleted` は応答の `deleted` が真偽値のときだけ入り、そうでなければ `response_note` に残る。`result` の行が無ければ未確認。送信の失敗は `send_error`）を `~/.local/state/ynab-mcp/changes.jsonl`（`YNAB_MCP_WRITE_LOG` で変更可）に1行ずつ追記する。リポジトリの外なので、家計の実データがコミットされることはない
+4. **適用後に読み直して照合し**、頼んだとおりと確かめられたときだけ適用済みと返す（上の「適用の結果の読み方」）
+5. **記録を残す**。送る直前（`stage: before_send`）と読み直し後（`stage: result`）の2行を `~/.local/state/ynab-mcp/changes.jsonl`（`YNAB_MCP_WRITE_LOG` で変更可）に追記し、試行ごとの `attempt_id` で対にする（`apply_budget_changes` は全カテゴリが同じ `attempt_id` で、`category_id` で対にする）。`result` の行が無ければ未確認。送る前の行が書けなければ送らない。予定取引の削除は消す前の全項目、修正・取引の削除は変更前の全項目が残り、`response_deleted` は応答の `deleted` が真偽値のときだけ入る（予定取引の削除では、そうでなければ `response_note` に残る）。リポジトリの外なので、家計の実データがコミットされることはない
 
 有効にする手順:
 

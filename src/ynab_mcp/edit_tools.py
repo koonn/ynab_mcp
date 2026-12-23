@@ -5,21 +5,23 @@
    いたら何も書かずに止める。書いた後はキャッシュを使わず読み直して、頼んだとおりか照合した結果
    (confirmed / status / discrepancies)を返し、読み直した結果も変更記録(JSONL)に残す。
 
-送信は自動で再送しない。確認できなかった場合は confirmed=false の「未確認」で返す。
+applied=true は confirmed のときだけ。status は confirmed / mismatch(読み直すと違う) /
+unconfirmed(確かめられない) / send_failed(YNAB が断った)。送る直前と読み直しの後の2行を記録する。
+送った後は例外にしない。送信は自動で再送しない。
 振替・分割の取引は修正の対象外(取引の削除は警告つきで可)。YNAB_ALLOW_WRITE=1 のときだけ動く。
 """
 
-from collections.abc import Awaitable, Callable
-from typing import Any, Literal
+from typing import Literal
 
 from mcp.server.fastmcp import Context
 
 from . import create_plans, edit_plans, writes
-from .client import YnabApiError
-from .config import Settings, load_settings
+from .apply_flow import Attempt, Unverifiable, apply_once, require_entity
+from .client import YnabNotFoundError
+from .config import load_settings
 from .server import mcp
 from .tools import _amounts, _client, _resolve_budget_id
-from .write_tools import RETRY_NOTE, _drift_error, _pending, _require_write, _try_log
+from .write_tools import _drift_error, _pending, _require_write
 
 FlagColor = Literal["red", "orange", "yellow", "green", "blue", "purple"]
 Direction = Literal["expense", "income"]
@@ -82,64 +84,6 @@ async def _fresh_refs(client, budget_id: str) -> tuple[list[dict], list[dict], l
     groups = await client.get_categories(budget_id, fresh=True)
     payees = await client.list_payees(budget_id, fresh=True)
     return accounts, groups, payees
-
-
-# --- 適用後の共通処理(読み直し・記録・結果) ------------------------------------------------
-
-
-async def _send(settings: Settings, log_base: dict, send: Callable[[], Awaitable[Any]]) -> Any:
-    """書き込みを1回だけ送る。失敗したら記録して、確認できていないことを伝えて投げ直す。"""
-    try:
-        return await send()
-    except YnabApiError as e:
-        _try_log(settings.write_log_path, {**log_base, "status": "send_failed", "error": str(e)})
-        raise YnabApiError(
-            f"送信が失敗しました: {e} 。反映されたかどうか確認できていません。{RETRY_NOTE}"
-        ) from e
-
-
-async def _reread(reread: Callable[[], Awaitable[dict | None]]) -> tuple[dict | None, str | None]:
-    """キャッシュを使わず読み直す。(実体, 読めなかった理由) を返す。"""
-    try:
-        return await reread(), None
-    except YnabApiError as e:
-        return None, f"書き込み後の読み直しに失敗した: {e}"
-
-
-def _finish(
-    settings: Settings,
-    log_base: dict,
-    result: dict,
-    status: str,
-    discrepancies: list[dict],
-    actual: Any,
-    problem: str | None,
-) -> dict:
-    """読み直しの結果を変更記録に残し、status / confirmed / 食い違いを結果へ足して返す。"""
-    log_error = _try_log(
-        settings.write_log_path,
-        {
-            **log_base,
-            "status": status,
-            "discrepancies": discrepancies,
-            "actual": actual,
-            "problem": problem,
-        },
-    )
-    result.update(
-        {
-            "applied": True,
-            "status": status,
-            "confirmed": status == "confirmed",
-            "discrepancies": discrepancies,
-        }
-    )
-    if status != "confirmed":
-        reason = problem or "読み直した内容が頼んだ内容と食い違っている(discrepancies)。"
-        result["warning"] = f"書き込みを送ったが、内容を確認できていない。{reason}{RETRY_NOTE}"
-    if log_error:
-        result["log_error"] = log_error
-    return result
 
 
 # --- 取引・予定取引の修正 -------------------------------------------------------------------
@@ -296,16 +240,13 @@ async def _apply_update(ctx: Context, token: str, scheduled: bool) -> dict:
         "requested": plan["body"],
     }
     update = client.update_scheduled_transaction if scheduled else client.update_transaction
-    await _send(settings, log_base, lambda: update(budget_id, item["id"], plan["body"]))
 
-    actual, problem = await _reread(lambda: find(budget_id, item["id"]))
-    discrepancies: list[dict] = []
-    status = "unconfirmed"
-    if actual is not None:
-        discrepancies = edit_plans.find_edit_discrepancies(plan["expected"], actual, scheduled)
-        status = "mismatch" if discrepancies else "confirmed"
-    elif problem is None:
-        problem = "書き込み後の読み直しで対象が見つからない。"
+    async def check(_response, found):
+        found["actual"] = actual = await find(budget_id, item["id"])
+        if actual is None:
+            raise Unverifiable("書き込み後の読み直しで対象が見つからない。")
+        require_entity(actual, item["id"])
+        return edit_plans.find_edit_discrepancies(plan["expected"], actual, scheduled)
 
     result = {
         "kind": kind,
@@ -314,7 +255,12 @@ async def _apply_update(ctx: Context, token: str, scheduled: bool) -> dict:
         "changes": [_change_view(c) for c in plan["changes"]],
         "requested_after": _view(plan["after"]),
     }
-    return _finish(settings, log_base, result, status, discrepancies, actual, problem)
+    outcome = await apply_once(
+        Attempt(settings.write_log_path, log_base),
+        lambda: update(budget_id, item["id"], plan["body"]),
+        check,
+    )
+    return {**result, **outcome}
 
 
 @mcp.tool()
@@ -323,9 +269,10 @@ async def apply_update_transaction(ctx: Context, confirmation_token: str) -> dic
 
     ユーザーがプレビュー内容に明示的に同意したときだけ呼ぶこと。トークンは1回限り・10分で失効。
     他の種類のトークンは使えない。直前にキャッシュを使わず読み直し、プレビュー時から対象が
-    変わっていたら何も書かずに止める。書いた後に読み直して頼んだとおりか照合し、confirmed(true/
-    false)と食い違いを返す。confirmed が false なら未確認なので、自動で再送せず YNAB で状態を
-    確かめること。修正前後と読み直しの結果は変更記録に残る。
+    変わっていたら何も書かずに止める。書いた後に読み直して頼んだとおりと確かめられたときだけ
+    applied=true・status="confirmed"。それ以外は applied=false で、status は mismatch(読み直すと
+    違う。discrepancies) / unconfirmed(確かめられない) / send_failed(YNAB が断った)。
+    自動で再送せず、YNAB で状態を確かめるまで送り直さないこと。修正前後と結果は変更記録に残る。
     """
     return await _apply_update(ctx, confirmation_token, scheduled=False)
 
@@ -336,9 +283,10 @@ async def apply_update_scheduled_transaction(ctx: Context, confirmation_token: s
 
     ユーザーがプレビュー内容に明示的に同意したときだけ呼ぶこと。トークンは1回限り・10分で失効。
     他の種類のトークンは使えない。直前にキャッシュを使わず読み直し、プレビュー時から対象が
-    変わっていたら何も書かずに止める。書いた後に読み直して頼んだとおりか照合し、confirmed(true/
-    false)と食い違いを返す。confirmed が false なら未確認なので、自動で再送せず YNAB で状態を
-    確かめること。修正前後と読み直しの結果は変更記録に残る。
+    変わっていたら何も書かずに止める。書いた後に読み直して頼んだとおりと確かめられたときだけ
+    applied=true・status="confirmed"。それ以外は applied=false で、status は mismatch(読み直すと
+    違う。discrepancies) / unconfirmed(確かめられない) / send_failed(YNAB が断った)。
+    自動で再送せず、YNAB で状態を確かめるまで送り直さないこと。修正前後と結果は変更記録に残る。
     """
     return await _apply_update(ctx, confirmation_token, scheduled=True)
 
@@ -383,9 +331,11 @@ async def apply_delete_transaction(ctx: Context, confirmation_token: str) -> dic
 
     ユーザーがプレビュー内容に明示的に同意したときだけ呼ぶこと。削除は元に戻せない。
     トークンは1回限り・10分で失効。他の種類のトークンは使えない。直前にキャッシュを使わず読み直し、
-    プレビュー時から1項目でも変わっていたら何も消さずに止める。削除の応答を確かめ、さらに読み直して
-    消えたこと(または deleted=true)を確かめ、confirmed(true/false)で返す。消した全項目と読み直しの
-    結果は変更記録に残る。confirmed が false なら未確認なので、自動で再送せず YNAB で確かめること。
+    プレビュー時から1項目でも変わっていたら何も消さずに止める。削除の後に読み直し、404 か、id が
+    一致して deleted=true のときだけ applied=true・status="confirmed"(対象は deleted)。それ以外は
+    applied=false(対象は target)で、status は mismatch(まだ残っている) / unconfirmed(確かめ
+    られない) / send_failed(YNAB が断った)。自動で再送せず、YNAB で状態を確かめるまで
+    送り直さないこと。消す全項目と結果は変更記録に残る。
     """
     _require_write()
     settings = load_settings()
@@ -406,28 +356,39 @@ async def apply_delete_transaction(ctx: Context, confirmation_token: str) -> dic
         "target_id": item["id"],
         "transaction": item,
     }
-    response = await _send(
-        settings, log_base, lambda: client.delete_transaction(budget_id, item["id"])
-    )
-    response_deleted = bool(response.get("deleted"))
+    extra = {"response_deleted": None}
+    deleted_view = _view(item)
 
-    actual, problem = await _reread(lambda: client.find_transaction(budget_id, item["id"]))
-    discrepancies: list[dict] = []
-    status = "unconfirmed"
-    if problem is None:
-        gone = actual is None or bool(actual.get("deleted"))
-        status = "confirmed" if gone else "mismatch"
-        if not gone:
-            discrepancies = [{"field": "deleted", "requested": True, "actual": False}]
-    result = {
+    async def send():
+        response = await client.delete_transaction(budget_id, item["id"])
+        # 外から来た値はそのまま持ち回らない。真偽値のときだけ使う(消えた証拠にはしない)
+        value = response.get("deleted") if isinstance(response, dict) else None
+        if isinstance(value, bool):
+            extra["response_deleted"] = value
+
+    async def check(_response, found):
+        # find_transaction は使わない(200 の null と 404 がどちらも None になるため)
+        try:
+            actual = await client.get_transaction(budget_id, item["id"])
+        except YnabNotFoundError:
+            return []
+        found["actual"] = actual
+        require_entity(actual, item["id"])
+        if not isinstance(actual.get("deleted"), bool):
+            raise Unverifiable("読み直しの応答から削除されたかどうかを読み取れない。")
+        if actual["deleted"]:
+            return []
+        return [{"field": "deleted", "requested": True, "actual": False}]
+
+    outcome = await apply_once(Attempt(settings.write_log_path, log_base), send, check, extra)
+    gone = outcome["confirmed"]
+    return {
         "kind": "transaction_delete",
         "budget_id": budget_id,
-        "deleted": _view(item),
-        "response_deleted": response_deleted,
-        "confirmed_gone": status == "confirmed",
+        "deleted" if gone else "target": deleted_view,
+        "confirmed_gone": gone,
+        **outcome,
     }
-    log_base["response_deleted"] = response_deleted
-    return _finish(settings, log_base, result, status, discrepancies, actual, problem)
 
 
 # --- 支払先の名前変更 -----------------------------------------------------------------
@@ -468,9 +429,10 @@ async def apply_rename_payee(ctx: Context, confirmation_token: str) -> dict:
 
     ユーザーがプレビュー内容に明示的に同意したときだけ呼ぶこと。トークンは1回限り・10分で失効。
     他の種類のトークンは使えない。直前にキャッシュを使わず読み直し、支払先が変わっていたり新しい
-    名前を別の支払先が使い始めていたら何も書かずに止める。書いた後に読み直して照合し、
-    confirmed(true/false)と食い違いを返す。confirmed が false なら未確認なので、自動で再送せず
-    YNAB で確かめること。変更前後と読み直しの結果は変更記録に残る。
+    名前を別の支払先が使い始めていたら何も書かずに止める。書いた後に読み直して頼んだとおりと
+    確かめられたときだけ applied=true・status="confirmed"。それ以外は applied=false で、status は
+    mismatch / unconfirmed / send_failed。自動で再送せず、YNAB で確かめるまで送り直さないこと。
+    変更前後と結果は変更記録に残る。
     """
     _require_write()
     settings = load_settings()
@@ -494,25 +456,23 @@ async def apply_rename_payee(ctx: Context, confirmation_token: str) -> dict:
         "before": plan["before"],
         "requested": plan["body"],
     }
-    await _send(
-        settings, log_base, lambda: client.update_payee(budget_id, item["id"], plan["body"])
+
+    async def check(_response, found):
+        payees = await client.list_payees(budget_id, fresh=True)
+        found["actual"] = actual = edit_plans.find_payee(payees, item["id"])
+        if actual is None:
+            raise Unverifiable("書き込み後の読み直しで支払先が見つからない。")
+        return edit_plans.find_payee_discrepancies(plan, actual)
+
+    outcome = await apply_once(
+        Attempt(settings.write_log_path, log_base),
+        lambda: client.update_payee(budget_id, item["id"], plan["body"]),
+        check,
     )
-
-    async def reread():
-        return edit_plans.find_payee(await client.list_payees(budget_id, fresh=True), item["id"])
-
-    actual, problem = await _reread(reread)
-    discrepancies: list[dict] = []
-    status = "unconfirmed"
-    if actual is not None:
-        discrepancies = edit_plans.find_payee_discrepancies(plan, actual)
-        status = "mismatch" if discrepancies else "confirmed"
-    elif problem is None:
-        problem = "書き込み後の読み直しで支払先が見つからない。"
-    result = {
+    return {
         "kind": "payee_rename",
         "budget_id": budget_id,
         "payee_id": item["id"],
         "change": {"field": "name", "before": plan["before"], "after": plan["after"]},
+        **outcome,
     }
-    return _finish(settings, log_base, result, status, discrepancies, actual, problem)
