@@ -36,7 +36,7 @@ from ynab_mcp.edit_tools import (
 )
 from ynab_mcp.server import mcp  # noqa: F401  (循環importを避ける)
 from ynab_mcp.write_tools import apply_budget_changes, preview_assignments, preview_targets
-from ynab_mcp.writes import PendingStore, append_log
+from ynab_mcp.writes import ChangeRequestError, PendingStore, append_log
 
 
 @dataclass
@@ -891,3 +891,60 @@ def test_rate_limited_reread_does_not_invite_a_retry(name, log_path):
 
     assert_not_applied(result, "unconfirmed")
     assert "再試行" not in result["warning"]
+
+
+# --- 金額 0 と周期・期日などの同時指定は断る
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"goal_frequency": "weekly"},
+        {"goal_frequency": "monthly"},
+        {"goal_frequency": "yearly", "goal_target_date": "2027-01-01"},
+        {"goal_target_date": "2027-01-01"},
+        {"goal_needs_whole_amount": True},
+    ],
+)
+@pytest.mark.parametrize("amount", [{"goal_target": 0}, {"goal_target_milliunits": 0}])
+def test_zero_target_with_other_goal_settings_is_refused(log_path, amount, extra):
+    h = Harness("targets", log_path)
+    changes = [{"category_id": "rent", **amount, **extra}]
+
+    with pytest.raises(ChangeRequestError, match="目標を外すなら"):
+        asyncio.run(preview_targets(h.ctx, changes=changes, budget_id="b1"))
+    assert h.sent == [] and h.log() == []
+
+
+@pytest.mark.parametrize("amount", [{"goal_target": 0}, {"goal_target_milliunits": 0}])
+def test_zero_target_alone_is_shown_as_removal(log_path, amount):
+    h = Harness("targets", log_path)
+    changes = [{"category_id": "rent", **amount}]
+    result = asyncio.run(preview_targets(h.ctx, changes=changes, budget_id="b1"))
+
+    assert result["changes"][0]["effect"] == "目標を解除する"
+
+
+@pytest.mark.parametrize(
+    "extra", [{}, {"goal_target_date": "2027-01-01"}], ids=["amount_only", "with_date"]
+)
+def test_zero_target_of_credit_card_pay_off_is_allowed(log_path, extra):
+    h = Harness("targets", log_path)
+    h.ynab.categories["rent"]["goal_type"] = "TBD"
+    original = h.ynab.handler
+
+    def grouped(request):
+        response = original(request)
+        if request.url.path.endswith("/categories"):
+            data = json.loads(response.content)["data"]
+            data["category_groups"][0]["name"] = "Credit Card Payments"
+            return httpx.Response(200, json={"data": data})
+        return response
+
+    h.ynab.handler = grouped
+    client = YnabClient(load_settings(), transport=httpx.MockTransport(h._handler))
+    h.ctx.request_context.lifespan_context.client = client
+    changes = [{"category_id": "rent", "goal_target": 0, **extra}]
+    result = asyncio.run(preview_targets(h.ctx, changes=changes, budget_id="b1"))
+
+    assert "effect" not in result["changes"][0]

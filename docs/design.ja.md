@@ -144,7 +144,7 @@ preview_assignments / preview_targets ──▶ 確認トークン ──(ユー
 
 - 入力: `changes: [{category_id, goal_target | goal_target_milliunits, goal_target_date?, goal_needs_whole_amount?, goal_frequency?, clear_target?}]`、`budget_id?`
 - 出力: `{confirmation_token, ..., changes: [{category_id, category_name, category_group_name, before: {goal_type, goal_target, goal_target_date, goal_needs_whole_amount, goal_cadence, goal_cadence_frequency, goal_day}, requested: {送る項目}}]}`
-- API の制約のうち手元で分かるもの（負の目標額、`goal_frequency` に `goal_target` が無い、`yearly` に日付が無い、`weekly` に日付がある、`clear_target` と他の項目の同時指定）は、プレビューの時点で弾く。
+- API の制約のうち手元で分かるもの（負の目標額、`goal_frequency` に `goal_target` が無い、`yearly` に日付が無い、`weekly` に日付がある、`clear_target` と他の項目の同時指定、解除になる目標額 0 と他の目標の設定の同時指定）は、プレビューの時点で弾く。解除になる 0 だけの指定は、出力の `changes` に `effect: "目標を解除する"` を付ける（判定は `writes.zero_removes`。クレジットカード支払いの `TBD` への 0 と、同カテゴリへの期日つきの 0 は目標額として扱う）。
 
 #### `apply_budget_changes`
 

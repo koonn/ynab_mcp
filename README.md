@@ -68,7 +68,7 @@ Claude Desktopの設定ファイル（`~/Library/Application Support/Claude/clau
 ### 書き込み（割り当て・目標・予定取引の削除・取引と予定取引の作成・修正・削除・支払先の改名）
 
 - `preview_assignments(month, changes, budget_id?)` — 指定月の割り当て変更をプレビューする。今の額 → 新しい額、Ready to Assign の変化（見込み）を返し、確認トークンを発行する。**書き込まない**
-- `preview_targets(changes, budget_id?)` — カテゴリの目標変更をプレビューし、確認トークンを発行する。**書き込まない**
+- `preview_targets(changes, budget_id?)` — カテゴリの目標変更をプレビューし、確認トークンを発行する。**書き込まない**。目標額 0 は目標の解除（クレジットカード支払いの完済目標を除く）で、プレビューに `effect: 目標を解除する` と出る。0 と周期・期日などの同時指定はエラー
 - `apply_budget_changes(confirmation_token)` — トークンの変更を書き込み、読み直して照合する（1件ごとの結果は `changes` の `status`）
 - `preview_delete_scheduled_transaction(scheduled_transaction_id, budget_id?)` — 予定取引1件の削除をプレビューする。消す対象の全項目と確認トークンを返す。**消さない**
 - `apply_delete_scheduled_transaction(confirmation_token)` — プレビューした予定取引を削除し、1件を読み直して消えた（404 か、`id` が一致して `deleted: true`）と確かめられたときだけ `applied: true` を返す。それ以外は `applied: false`・`status: unconfirmed`（`unconfirmed_reason` が `still_present` か `reread_failed`）で、**再送せず** YNAB の画面か読み直しで確かめる。**元に戻せない**。割り当て・目標用のトークンでは使えない（逆も同じ）

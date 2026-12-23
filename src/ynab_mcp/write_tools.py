@@ -157,6 +157,8 @@ async def preview_targets(
     何も書き込まない。各カテゴリの今の目標と、送る変更内容を返す。goal_target は通貨単位か
     goal_target_milliunits。goal_frequency(monthly/weekly/yearly)を指定すると既存の目標を
     その周期の NEED 目標に置き換える(yearly は goal_target_date 必須)。
+    goal_target の 0 は目標の解除(クレジットカード支払いの完済目標を除く)で、結果の effect に
+    そう出る。0 は周期・期日などの目標の設定と一緒には指定できない。
     結果をユーザーに見せて同意を得てから apply_budget_changes を呼ぶこと。
     """
     _require_write()
@@ -178,6 +180,7 @@ async def preview_targets(
                 "category_group_name": i["category_group_name"],
                 "before": _goal_view(i["before"]),
                 "requested": _goal_view(i["body"]),
+                **({"effect": "目標を解除する"} if writes.zero_removes(i) else {}),
             }
             for i in plan["items"]
         ],
