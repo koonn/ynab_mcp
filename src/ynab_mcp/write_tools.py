@@ -12,12 +12,18 @@
 予定取引の作成・編集は扱わない。
 """
 
-from typing import Literal, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
+from uuid import uuid4
 
 from mcp.server.fastmcp import Context
 
 from . import aggregations, writes
-from .client import WRITE_DISABLED_MESSAGE, YnabApiError, YnabClient
+from .client import (
+    WRITE_DISABLED_MESSAGE,
+    YnabApiError,
+    YnabClient,
+    YnabNotFoundError,
+)
 from .config import load_settings
 from .server import mcp
 from .tools import _amounts, _client, _resolve_budget_id
@@ -367,6 +373,17 @@ async def preview_delete_scheduled_transaction(
     }
 
 
+def _utf8_safe(value: Any) -> Any:
+    """UTF-8 にできない文字(対になっていないサロゲート)を \\udXXX の表記に置き換える。"""
+    if isinstance(value, str):
+        return value.encode("utf-8", "backslashreplace").decode("utf-8")
+    if isinstance(value, dict):
+        return {_utf8_safe(k): _utf8_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_utf8_safe(v) for v in value]
+    return value
+
+
 @mcp.tool()
 async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: str) -> dict:
     """[書き込み・2段目] プレビューで発行した確認トークンの予定取引を YNAB から削除する。
@@ -379,7 +396,7 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
     入れるだけで、消えた証拠にしない)。それ以外は applied=false・status="unconfirmed" で、
     unconfirmed_reason は still_present(まだ残っている)か reread_failed(読み直せなかった)。
     unconfirmed は「失敗したのでもう一度消す」ではない。再送せず、YNAB の画面か読み直しで確かめる。
-    消す前の全項目は送る直前に、結果は読み直しの後に、変更記録に残す。
+    消す前の全項目は送る直前に、結果は読み直しの後に、変更記録に残す(2行は attempt_id で対にする)。
     """
     _require_write()
     settings = load_settings()
@@ -398,6 +415,8 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
         "kind": "scheduled_transaction_delete",
         "budget_id": budget_id,
         "target_id": item["id"],
+        # 試行ごとの目印。同じ対象への適用が重なっても、before_send と result の行を対にできる
+        "attempt_id": uuid4().hex,
     }
     # 送る前に書く。この後にプロセスが落ちても、送ったかもしれないことと未確認が記録に残る。
     # ここで書けなければ例外になり、DELETE は送らない。
@@ -419,27 +438,39 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
     except Exception as e:
         send_error = f"{type(e).__name__}: {e}"
 
-    # 応答の deleted は消えた証拠にしない。1件取得の読み直し(キャッシュなし)だけで判定する
+    # 応答の deleted は消えた証拠にしない。1件取得の読み直し(キャッシュなし)だけで判定する。
+    # 消えたとするのは、404 か、id が対象と一致して deleted が真偽値の true のときだけ。
+    # find_scheduled_transaction は使わない(200 の null と 404 がどちらも None になるため)
     reason = None
     try:
-        actual = await client.find_scheduled_transaction(budget_id, item["id"])
-        if actual is not None and actual.get("deleted") is not True:
-            if actual.get("id") != item["id"] or actual.get("deleted") is not False:
-                raise ValueError("応答から削除されたかどうかを読み取れない")
+        actual = await client.get_scheduled_transaction(budget_id, item["id"])
+        deleted = actual.get("deleted") if isinstance(actual, dict) else None
+        if not isinstance(deleted, bool) or actual.get("id") != item["id"]:
+            raise ValueError("応答から削除されたかどうかを読み取れない")
+        if not deleted:
             reason = "still_present"
+    except YnabNotFoundError:
+        pass
     except Exception as e:
         reason = "reread_failed"
         reread_error = f"{type(e).__name__}: {e}"
 
     gone = reason is None
-    outcome = {
-        "status": "confirmed" if gone else "unconfirmed",
-        "unconfirmed_reason": reason,
-        "response_deleted": response_deleted,
-        "send_error": send_error,
-        "reread_error": reread_error,
-    }
-    log_error = _try_log(settings.write_log_path, {**log_base, "stage": "result", **outcome})
+    outcome = _utf8_safe(
+        {
+            "status": "confirmed" if gone else "unconfirmed",
+            "unconfirmed_reason": reason,
+            "response_deleted": response_deleted,
+            "send_error": send_error,
+            "reread_error": reread_error,
+        }
+    )
+    # _try_log(OSError だけを受ける)は使わない。送信後は、どんな失敗でも結果を返す
+    log_error = None
+    try:
+        writes.append_log(settings.write_log_path, {**log_base, "stage": "result", **outcome})
+    except Exception as e:
+        log_error = f"書き込み後に変更記録へ書けませんでした: {type(e).__name__}: {e}"
 
     result = {
         "applied": gone,
@@ -447,6 +478,7 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
         "confirmed_gone": gone,
         "kind": "scheduled_delete",
         "budget_id": budget_id,
+        "attempt_id": log_base["attempt_id"],
         **outcome,
         "deleted" if gone else "target": _scheduled_view(item),
     }
@@ -459,7 +491,7 @@ async def apply_delete_scheduled_transaction(ctx: Context, confirmation_token: s
         result["warning"] = f"削除は未確認。{found}{DELETE_UNCONFIRMED_NOTE}"
     if log_error:
         result["log_error"] = log_error
-    return result
+    return _utf8_safe(result)
 
 
 def _try_log(path, record: dict) -> str | None:

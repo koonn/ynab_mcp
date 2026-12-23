@@ -19,7 +19,7 @@ from ynab_mcp.write_tools import (
     preview_delete_scheduled_transaction,
     preview_targets,
 )
-from ynab_mcp.writes import ChangeRequestError, PendingStore
+from ynab_mcp.writes import ChangeRequestError, PendingStore, append_log
 
 MONTH = "2026-12-01"
 
@@ -44,7 +44,7 @@ class FakeYnab:
         # "timeout" / "unreadable" なら DELETE の応答が返らない・読めない(削除は ignore_delete 次第)
         self.delete_failure: str | None = None
         # 削除の後の1件取得の壊れ方。None なら今の状態を返す
-        self.reread_failure: str | int | None = None
+        self.reread_failure: str | int | dict | None = None
         self.gone_is_404 = False
         self.single_reads = 0
         self.fail_patch_for: str | None = None
@@ -107,6 +107,8 @@ class FakeYnab:
                 raise httpx.ConnectError("unreachable", request=request)
             if self.reread_failure == "unreadable":
                 return httpx.Response(200, text="<html>maintenance</html>")
+            if isinstance(self.reread_failure, dict):  # 200 の中身をそのまま差し替える
+                return httpx.Response(200, json={"data": self.reread_failure})
             if self.reread_failure == "empty":
                 return httpx.Response(200, json={"data": {"scheduled_transaction": {}}})
             if isinstance(self.reread_failure, int):
@@ -557,6 +559,87 @@ class TestApplyDeleteScheduled:
         assert (after["status"], after["unconfirmed_reason"]) == ("unconfirmed", "reread_failed")
         assert after["reread_error"] == result["reread_error"]
 
+    @pytest.mark.parametrize(
+        "scheduled",
+        [
+            None,
+            [],
+            "s1",
+            {"id": "s2", "deleted": True},
+            {"deleted": True},
+            {"id": "s1"},
+            {"id": "s1", "deleted": None},
+            {"id": "s1", "deleted": "true"},
+            {"id": "s1", "deleted": 1},
+        ],
+    )
+    def test_reread_body_that_does_not_prove_deletion(self, ctx, ynab, env, scheduled):
+        ynab.reread_failure = {"scheduled_transaction": scheduled}
+        result = apply_delete(ctx)
+
+        assert_unconfirmed(result, "reread_failed")
+        assert ynab.deletes == ["s1"]
+        assert read_log(env)[-1]["unconfirmed_reason"] == "reread_failed"
+
+    def test_attempt_id_pairs_the_lines_of_each_attempt(self, ctx, ynab, env, monkeypatch):
+        ynab.ignore_delete = True
+        first = apply_delete(ctx)
+
+        def fail_result_line(path, record):
+            if record["stage"] == "result":
+                raise OSError("disk full")
+            append_log(path, record)
+
+        monkeypatch.setattr("ynab_mcp.writes.append_log", fail_result_line)
+        second = apply_delete(ctx)
+
+        assert second["log_error"]
+        assert first["attempt_id"] != second["attempt_id"]
+        assert [(r["stage"], r["attempt_id"]) for r in read_log(env)] == [
+            ("before_send", first["attempt_id"]),
+            ("result", first["attempt_id"]),
+            ("before_send", second["attempt_id"]),
+        ]
+
+    @pytest.mark.parametrize("where", ["delete_response", "reread_error"])
+    def test_unencodable_text_from_ynab_still_returns_a_result(self, ctx, ynab, env, where):
+        """対になっていないサロゲートを含む応答でも、結果を返し、記録も残す。"""
+        ynab.ignore_delete = True
+        original = ynab.handler
+
+        def surrogate(request):
+            is_reread = request.method == "GET" and request.url.path.endswith("/s1")
+            if where == "delete_response" and request.method == "DELETE":
+                original(request)
+                body = rb'{"data": {"scheduled_transaction": {"deleted": "\ud800"}}}'
+                return httpx.Response(200, content=body)
+            if where == "reread_error" and is_reread:
+                return httpx.Response(400, content=rb'{"error": {"detail": "\ud800"}}')
+            return original(request)
+
+        client = YnabClient(load_settings(), transport=httpx.MockTransport(surrogate))
+        ctx.request_context.lifespan_context.client = client
+        result = apply_delete(ctx)
+
+        assert result["status"] == "unconfirmed"
+        assert "\\ud800" in json.dumps(result)
+        json.dumps(result, ensure_ascii=False).encode("utf-8")
+        assert ynab.deletes == ["s1"]
+        assert "log_error" not in result
+        assert read_log(env)[-1]["stage"] == "result"
+
+    def test_result_line_encoding_failure_returns_log_error(self, ctx, ynab, monkeypatch):
+        def fail_result_line(path, record):
+            if record["stage"] == "result":
+                "\ud800".encode()
+
+        monkeypatch.setattr("ynab_mcp.writes.append_log", fail_result_line)
+        result = apply_delete(ctx)
+
+        assert result["status"] == "confirmed"
+        assert "UnicodeEncodeError" in result["log_error"]
+        assert ynab.deletes == ["s1"]
+
     @pytest.mark.parametrize("gone_is_404", [True, False])
     def test_confirmed_by_404_or_deleted_flag(self, ctx, ynab, env, gone_is_404):
         ynab.gone_is_404 = gone_is_404
@@ -598,7 +681,7 @@ class TestApplyDeleteScheduled:
         async def crash(*args):
             raise Crash
 
-        client.find_scheduled_transaction = crash
+        client.get_scheduled_transaction = crash
         with pytest.raises(Crash):
             apply_delete(ctx)
 
