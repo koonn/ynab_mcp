@@ -20,11 +20,18 @@ class Settings:
 
 
 def load_settings() -> Settings:
-    api_token = os.environ.get("YNAB_API_TOKEN")
+    # 貼り付けや `$(cat ...)` で付く前後の空白・改行は取り除いて使う。
+    api_token = os.environ.get("YNAB_API_TOKEN", "").strip()
     if not api_token:
         raise ConfigError(
             "環境変数 YNAB_API_TOKEN が設定されていません。"
             "YNABのPersonal Access Tokenをexportしてください。"
+        )
+    if not all(" " <= ch <= "~" for ch in api_token):
+        # HTTPヘッダーに載らない値。エラー文に鍵の値は入れない。
+        raise ConfigError(
+            "環境変数 YNAB_API_TOKEN に、途中の改行・制御文字・ASCII以外の文字が含まれています。"
+            "Personal Access Tokenを入れ直してください。"
         )
     return Settings(
         api_token=api_token,
